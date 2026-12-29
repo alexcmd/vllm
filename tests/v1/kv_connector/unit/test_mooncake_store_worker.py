@@ -5833,10 +5833,15 @@ def test_lookup_applies_swa_mask_before_accessing_hashes():
 
     worker.lookup(96, block_hashes)
 
-    # Full-attention chunks (compact hashes at 3, 7, 11) plus only the reachable
-    # SWA boundary tails (chunks 3, 7, 11) are hash-accessed. Every masked SWA
-    # chunk in between is skipped before both the hash access and key build.
-    assert accessed_before_rpc == [3, 7, 11, 3, 7, 11]
+    # Full attention and SWA share boundaries. Read each hash only once
+    # while preserving both groups' keys in group-major order.
+    assert accessed_before_rpc == [3, 7, 11]
+    keys = worker.store.batch_is_exist.call_args.args[0]
+    assert [key.split("@group:")[1] for key in keys] == [
+        f"{group}@{block_hash.hex()}"
+        for group in (0, 1)
+        for block_hash in (b"h3", b"h7", b"h11")
+    ]
 
 
 # ---------------------------------------------------------------------------

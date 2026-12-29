@@ -2755,6 +2755,11 @@ class MooncakeStoreWorker:
         candidate_meta: list[tuple[int, bytes, int]] = []
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
+        # Many KV groups refer to the same block boundary. Materialize its
+        # bytes and hex once per lookup, only after applying the group mask.
+        boundary_hashes: dict[int, tuple[bytes, str]] | None = (
+            {} if len(self.token_dbs) > 1 else None
+        )
         for g_idx, db in enumerate(self.token_dbs):
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
@@ -2772,13 +2777,21 @@ class MooncakeStoreWorker:
                 ):
                     continue
                 end_token = (unit_id + 1) * unit_size
-                h = block_hashes[end_token // self.hash_block_size - 1]
-                hash_hex = h.hex()
+                if boundary_hashes is None:
+                    h = block_hashes[end_token // self.hash_block_size - 1]
+                    hash_bytes, hash_hex = bytes(h), h.hex()
+                else:
+                    entry = boundary_hashes.get(end_token)
+                    if entry is None:
+                        h = block_hashes[end_token // self.hash_block_size - 1]
+                        entry = (bytes(h), h.hex())
+                        boundary_hashes[end_token] = entry
+                    hash_bytes, hash_hex = entry
                 for key_prefix in key_prefixes:
                     candidate_keys.append(
                         PoolKey.build_key_string(key_prefix, hash_hex)
                     )
-                candidate_meta.append((g_idx, bytes(h), end_token))
+                candidate_meta.append((g_idx, hash_bytes, end_token))
 
         if not candidate_keys:
             return MooncakeLookupResult(0)
