@@ -7,6 +7,7 @@ from __future__ import annotations
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
+import os
 import torch
 
 from vllm.platforms import current_platform
@@ -22,6 +23,9 @@ _HISPARSE_OP_NAMES = (
     "hisparse_gather_plan",
     "hisparse_gather_compact",
 )
+
+
+_BYTE_COPY_FILE = os.getenv("VLLM_M5_HISPARSE_BYTE_COPY_FILE", "")
 
 
 def _gather_rows_as_words(
@@ -112,7 +116,10 @@ class HiSparseBackend:
     ) -> None:
         """Copy device rows into staging without changing their payload format."""
         rows = row_ids.to(torch.long).clamp_min(0)
-        if _gather_rows_as_words(source, destination, rows):
+        # Experiment switch, local to a rank: the file selects the old byte copy.
+        if not (
+            _BYTE_COPY_FILE and os.path.exists(_BYTE_COPY_FILE)
+        ) and _gather_rows_as_words(source, destination, rows):
             return
         block_size = source.shape[1]
         payload = source[rows // block_size, rows % block_size]

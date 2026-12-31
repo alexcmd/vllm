@@ -571,6 +571,9 @@ def _restore_m5_topk(
             offset += size
 
 
+_SHARDQ_IN_GRAPH = os.getenv("VLLM_M5_SHARDQ_IN_GRAPH", "0") == "1"
+
+
 class _UnmappedGroupIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
     """Indexer metadata for a KV cache group that computes no slot mapping."""
 
@@ -591,8 +594,12 @@ class _UnmappedGroupIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
         )
 
     def _can_split(self, common: CommonAttentionMetadata) -> bool:
-        # No dynamic gathers or rank-dependent tensor shapes in captured steps.
-        if common.num_actual_tokens <= self._capture_limit or common.pcp_partitioned:
+        if common.pcp_partitioned:
+            return False
+        # Scoring, the exchange and the restore all run inside the indexer's eager
+        # break, so a prefill step may split under breakable graphs too. Decode-only
+        # steps, the ones captured whole, never get past the prefill check below.
+        if common.num_actual_tokens <= self._capture_limit and not _SHARDQ_IN_GRAPH:
             return False
         # The native builder treats short extends as decode. ShardQ can
         # disagree on this boundary: use the original plan rather than
@@ -817,6 +824,12 @@ class Mistral5Indexer(nn.Module):
         if prefill is not None and prefill.shardq_split is not None:
             rows = prefill.shardq_gather_indices
             assert rows is not None and prefill.chunks
+            # A graph pads the step. Quantization below clears only the compact
+            # rows, so padding would keep a former step's indices.
+            split = prefill.shardq_split
+            num_real = split.num_decode_tokens + int(split.num_tokens_per_rank.sum())
+            if q.shape[0] > num_real:
+                topk[num_real : q.shape[0]].fill_(-1)
             q = q.index_select(0, rows)
             weights = weights.index_select(0, rows)
         if self.compact_projection:
