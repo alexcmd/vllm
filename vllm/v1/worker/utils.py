@@ -562,6 +562,10 @@ def select_common_block_size(
         ValueError: If no valid block size found.
 
     """
+    if kv_manager_block_size <= 0:
+        raise ValueError(
+            f"Kernel manager block size must be positive, got {kv_manager_block_size}"
+        )
     specs = kv_cache_specs or [None] * len(backends)
     if layer_names is None:
         supported_sizes = [
@@ -573,6 +577,24 @@ def select_common_block_size(
             b.get_supported_kernel_block_sizes_for_layers(s, names)
             for b, s, names in zip(backends, specs, layer_names, strict=True)
         ]
+    for backend, sizes in zip(backends, supported_sizes, strict=True):
+        for size in sizes:
+            if isinstance(size, int):
+                if size <= 0:
+                    raise ValueError(
+                        f"Invalid block size declaration {size!r} for backend "
+                        f"{backend.get_name()}: exact sizes must be positive"
+                    )
+            elif isinstance(size, MultipleOf):
+                if size.base <= 0:
+                    raise ValueError(
+                        f"Invalid block size declaration {size!r} for backend "
+                        f"{backend.get_name()}: MultipleOf bases must be positive"
+                    )
+            else:
+                raise ValueError(
+                    f"Unknown supported size {size!r} for backend {backend.get_name()}"
+                )
     if _block_size_is_supported(supported_sizes, kv_manager_block_size):
         return kv_manager_block_size
 

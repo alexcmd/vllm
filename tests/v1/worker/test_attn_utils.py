@@ -18,6 +18,7 @@ import torch
 
 import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
+from tests.config_utils import create_test_vllm_config
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
@@ -33,6 +34,7 @@ from tests.v1.core.utils import (
 from vllm.config import ModelConfig, ParallelConfig, ParallelGroup, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import (
@@ -42,6 +44,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     subclass_attention_backend,
 )
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -51,7 +54,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
 )
 from vllm.v1.hisparse.backend import CUDAHiSparseBackend
-from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
+from vllm.v1.hisparse.binding import (
+    _largest_exact_kernel_block_size,
+    allocate_hisparse_kv_caches,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseRuntime,
@@ -87,6 +93,78 @@ from vllm.v1.worker.utils import (
     map_kv_caches_to_kernel_blocks,
     prepare_kernel_block_sizes,
 )
+
+
+class _DeclarationBackend(TritonAttentionBackend):
+    backend_name = "declaration"
+    declarations: list[int | MultipleOf] = []
+
+    @classmethod
+    def get_name(cls) -> str:
+        return cls.backend_name
+
+    @classmethod
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
+        return cls.declarations
+
+
+class _DeclarationLayer(AttentionLayerBase):
+    def __init__(
+        self,
+        backend: type[AttentionBackend],
+        layer_config: KVCacheLayerConfig,
+    ) -> None:
+        super().__init__()
+        self.backend = backend
+        self.layer_config = layer_config
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return self.backend
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return self.layer_config
+
+
+def _declaration_backend(
+    name: str, sizes: list[int | MultipleOf]
+) -> type[AttentionBackend]:
+    return type(
+        f"_{name}DeclarationBackend",
+        (_DeclarationBackend,),
+        {"backend_name": name, "declarations": sizes},
+    )
+
+
+def _mla_declaration_spec(
+    role: SparseCacheRole, block_size: int = 64
+) -> MLAAttentionSpec:
+    sparse = role is SparseCacheRole.SPARSE
+    return MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=576 if sparse else 132,
+        dtype=torch.bfloat16 if sparse else torch.uint8,
+        cache_role=role,
+        is_index_group_leader=sparse,
+        topk_buffer_width=128 if sparse else None,
+    )
+
+
+def _resolve_declarations(
+    declarations: dict[str, tuple[SparseCacheRole, list[int | MultipleOf]]],
+    block_size: int = 64,
+) -> dict[str, KVCacheLayerConfig]:
+    layer_configs = {}
+    layers = {}
+    for name, (role, sizes) in declarations.items():
+        layer_config = full_layer(_mla_declaration_spec(role, block_size))
+        backend = _declaration_backend(name.replace(".", "_"), sizes)
+        layer_configs[name] = layer_config
+        layers[name] = _DeclarationLayer(backend, layer_config)
+    config = create_test_vllm_config()
+    config.attention_config.hisparse_config = HiSparseConfig()
+    config.cache_config.enable_prefix_caching = False
+    return attn_utils_module.resolve_hisparse_specs(config, layer_configs, layers)
 
 
 @pytest.mark.parametrize(
@@ -171,6 +249,139 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
         customize_attention_spec(dense_backend, specs["dense"], "dense")
     )
     assert all(spec.block_size == block_size for spec in specs.values())
+
+
+@pytest.mark.parametrize(
+    ("block_size", "backend_sizes", "expected"),
+    [
+        (64, [], 64),
+        (64, [[64]], 64),
+        (64, [[32]], 32),
+        (64, [[16, 32]], 32),
+        (64, [[MultipleOf(16)], [32]], 32),
+        (8, [[MultipleOf(6)], [MultipleOf(10)]], None),
+        (64, [[0]], None),
+        (64, [[-64]], None),
+        (32, [[MultipleOf(64), 128], [64]], 64),
+        (64, [[32], [64]], None),
+        (64, [[MultipleOf(128)]], None),
+        (64, [[MultipleOf(64), MultipleOf(48)]], 64),
+        (64, [[64, MultipleOf(48)], [64, MultipleOf(80)]], 64),
+        (64, [[64, 128], [64, MultipleOf(80)]], 64),
+        (64, [[32, 64, 128], [64, 128]], 128),
+    ],
+)
+def test_largest_exact_kernel_block_size_declared_domain(
+    block_size, backend_sizes, expected
+):
+    backends = [
+        _declaration_backend(f"backend{index}", sizes)
+        for index, sizes in enumerate(backend_sizes)
+    ]
+    specs = [
+        _mla_declaration_spec(SparseCacheRole.INDEXER, block_size) for _ in backends
+    ]
+    if expected is None:
+        with pytest.raises(
+            ValueError, match="No compatible declared kernel block size"
+        ):
+            _largest_exact_kernel_block_size(block_size, backends, specs)
+    else:
+        assert _largest_exact_kernel_block_size(block_size, backends, specs) == expected
+
+
+@pytest.mark.parametrize("block_size", [0, -1])
+def test_largest_exact_kernel_block_size_rejects_nonpositive(block_size):
+    with pytest.raises(ValueError, match="must be positive"):
+        _largest_exact_kernel_block_size(block_size, [], [])
+
+
+@pytest.mark.parametrize("base", [0, -2])
+def test_largest_exact_kernel_block_size_checks_every_multiple_base(base):
+    backends = [
+        _declaration_backend("valid", [MultipleOf(16)]),
+        _declaration_backend("invalid", [MultipleOf(base)]),
+    ]
+    specs = [_mla_declaration_spec(SparseCacheRole.INDEXER) for _ in backends]
+    with pytest.raises(ValueError, match="MultipleOf base must be positive"):
+        _largest_exact_kernel_block_size(64, backends, specs)
+
+
+@pytest.mark.parametrize(
+    ("first_indexer", "second_indexer", "expected"),
+    [
+        ([MultipleOf(64)], [64, 128], 128),
+        ([MultipleOf(64), MultipleOf(48)], [64], 64),
+    ],
+)
+def test_resolve_hisparse_uses_declared_indexer_candidates(
+    first_indexer, second_indexer, expected
+):
+    resolved = _resolve_declarations(
+        {
+            "layers.0.attn": (SparseCacheRole.SPARSE, [64]),
+            "layers.0.indexer": (SparseCacheRole.INDEXER, first_indexer),
+            "layers.1.attn": (SparseCacheRole.SPARSE, [64]),
+            "layers.1.indexer": (SparseCacheRole.INDEXER, second_indexer),
+        }
+    )
+
+    assert resolved["layers.0.attn"].spec.block_size == 64
+    assert resolved["layers.1.attn"].spec.block_size == 64
+    assert resolved["layers.0.indexer"].spec.block_size == expected
+    assert resolved["layers.1.indexer"].spec.block_size == expected
+
+
+@pytest.mark.parametrize(
+    ("declarations", "block_size", "match"),
+    [
+        (
+            {
+                "main": (SparseCacheRole.SPARSE, [64]),
+                "indexer": (SparseCacheRole.INDEXER, [MultipleOf(0)]),
+            },
+            64,
+            r"MultipleOf\(0\) for backend indexer",
+        ),
+        (
+            {
+                "main": (SparseCacheRole.SPARSE, [32]),
+                "indexer": (SparseCacheRole.INDEXER, [0]),
+            },
+            64,
+            "0 for backend indexer",
+        ),
+        (
+            {
+                "main": (SparseCacheRole.SPARSE, [-64]),
+                "indexer": (SparseCacheRole.INDEXER, [-64]),
+            },
+            64,
+            "-64 for backend main",
+        ),
+        (
+            {
+                "main": (SparseCacheRole.SPARSE, [0]),
+                "indexer": (SparseCacheRole.INDEXER, [0]),
+            },
+            0,
+            "manager block size must be positive",
+        ),
+        (
+            {
+                "main": (SparseCacheRole.SPARSE, [-1]),
+                "indexer": (SparseCacheRole.INDEXER, [-1]),
+            },
+            -1,
+            "manager block size must be positive",
+        ),
+    ],
+)
+def test_resolve_hisparse_rejects_invalid_block_declarations(
+    declarations, block_size, match
+):
+    with pytest.raises(ValueError, match=match):
+        _resolve_declarations(declarations, block_size)
 
 
 def test_resolve_hisparse_specs_before_kv_cache_layout():
