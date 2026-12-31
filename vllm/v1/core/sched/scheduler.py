@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import itertools
 import time
 from collections import defaultdict, deque
@@ -272,6 +273,11 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        self._dq_path = os.getenv("VLLM_DEFERRED_TRACE")
+        self._dq_tick = 0.
+        self._dq_on = False
+        self._dq_last = {}
+        self._dq_skips = defaultdict(int)
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -1194,9 +1200,12 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, cause: str) -> None:
                 request_to_skip = from_queue.pop_request()
                 self.deferred_waiting.add(request_to_skip)
+                if self._dq_on:
+                    self._dq_last[id(request_to_skip)] = cause
+                    self._dq_skips[cause] += 1
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1246,7 +1255,7 @@ class Scheduler(SchedulerInterface):
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
-                    skip_request(request_queue)
+                    skip_request(request_queue, request.status.name)
                     continue
 
                 if (
@@ -1262,13 +1271,13 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
-                    skip_request(request_queue)
+                    skip_request(request_queue, "stale")
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
                 if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
-                    skip_request(request_queue)
+                    skip_request(request_queue, "lora")
                     continue
 
                 num_external_computed_tokens = 0
@@ -1327,7 +1336,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
-                            skip_request(request_queue)
+                            skip_request(request_queue, "lookup_pending")
                             continue
 
                         if self.prefix_replay_tokens and not (
@@ -1435,10 +1444,10 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens > 0
                         and self.kv_cache_manager.defers_hit(new_computed_blocks)
                     ):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "local_hit")
                         continue
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "ec")
                         continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
@@ -1463,7 +1472,7 @@ class Scheduler(SchedulerInterface):
                     effective_computed_tokens = num_computed_tokens
 
                     if self._ec_transfer_pending(request, effective_computed_tokens):
-                        skip_request(request_queue)
+                        skip_request(request_queue, "ec")
                         continue
 
                 encoder_inputs_to_schedule = None
@@ -1628,7 +1637,7 @@ class Scheduler(SchedulerInterface):
                         ):
                             self.encoder_cache_manager.free(request)
                         # Requeue it so it does not stall the requests behind it.
-                        skip_request(request_queue)
+                        skip_request(request_queue, "zero_tokens")
                         continue
 
                 # During async KV load, no forward pass is run yet.
@@ -1786,7 +1795,7 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
-                    skip_request(request_queue)
+                    skip_request(request_queue, "load_started")
                     continue
 
                 request = request_queue.pop_request()
@@ -3994,6 +4003,24 @@ class Scheduler(SchedulerInterface):
         )
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
+        if self._dq_path and time.monotonic() >= self._dq_tick:
+            self._dq_tick = time.monotonic() + 0.98
+            self._dq_on = os.path.isfile(self._dq_path)
+            if self._dq_on:
+                totals = defaultdict(int)
+                last = {}
+                for r in self.deferred_waiting:
+                    reason = self._dq_last.get(id(r), r.status.name)
+                    if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        reason = ("kv_received" if r.request_id in self.finished_recving_kv_req_ids
+                                  else "kv_inflight")
+                    last[id(r)] = reason
+                    totals[reason] += 1
+                self._dq_last = last
+                logger.info("DQ_SAMPLE %s", (time.time(), num_running, num_waiting, num_deferred, dict(totals), dict(self._dq_skips)))
+            else:
+                self._dq_last.clear()
+            self._dq_skips.clear()
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queued_workload = None
         if self.queued_workload_tally is not None:
