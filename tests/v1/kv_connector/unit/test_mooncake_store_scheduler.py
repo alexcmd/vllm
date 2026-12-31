@@ -1360,12 +1360,19 @@ def _add_pending_partial_tail_request(
     num_tokens: int,
     block_hashes: list[bytes],
     block_ids: tuple[list[int], ...],
+    two_groups: bool = False,
 ) -> SimpleNamespace:
     """Register a sub-block request and return the step that offloads its tail.
 
     The CoW block holding the tail is block 7, which the core deliberately keeps
     out of the request's block table.
     """
+    if two_groups:
+        if len(block_ids) != 1:
+            raise ValueError("two_groups expects one attention block table")
+        block_ids = (*block_ids, [])
+        scheduler._store_group_ids = (0, 1)
+        scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     request = SimpleNamespace(
         all_token_ids=list(range(num_tokens)),
         block_hashes=block_hashes,
@@ -1411,6 +1418,7 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
         num_tokens=13,
         block_hashes=[b"h0", b"h1", b"h2"],
         block_ids=([0],),
+        two_groups=True,
     )
 
     meta = scheduler.build_connector_meta(out)
@@ -1422,10 +1430,10 @@ def test_pending_partial_tail_emits_offload_only_reqmeta():
     assert req_meta.token_len_chunk == 0
     assert req_meta.boundary_puts == [(1, 7, 12)]
     assert req_meta.num_prompt_tokens == 13
-    assert req_meta.block_ids == ([0],)
+    assert req_meta.block_ids == ([0], [])
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    assert _pinned_ids(scheduler, store_job_id) == [7]
     assert scheduler._gpu_block_pool.blocks[0].ref_cnt == 0
     assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
     tracker = scheduler._request_trackers["req-0"]
@@ -1526,7 +1534,7 @@ def test_finished_partial_tail_is_pre_pinned_as_store_job(
         )
     ] + [(1, 50, 44)]
     assert req_meta.store_job_id is not None
-    assert set(scheduler._pinned_saves[req_meta.store_job_id][0]) == {50, *expected}
+    assert set(_pinned_ids(scheduler, req_meta.store_job_id)) == {50, *expected}
     assert all(pool.blocks[i].ref_cnt == 1 for i in expected + [50])
     assert scheduler._finished_partial_tail_metas == {}
 
@@ -1707,25 +1715,42 @@ def test_decode_boundary_state_offload_dropped_unclaimed():
     assert scheduler._request_trackers["req-0"].has_pending_offload is False
 
 
-def _register_offload_request(scheduler, *, prefill_end_tokens, num_prompt_tokens):
+def _register_offload_request(
+    scheduler,
+    *,
+    prefill_end_tokens,
+    num_prompt_tokens,
+    block_ids=([0],),
+    two_groups=False,
+):
+    if two_groups:
+        if len(block_ids) != 1:
+            raise ValueError("two_groups expects one attention block table")
+        block_ids = (*block_ids, [])
+        scheduler._store_group_ids = (0, 1)
+        scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     request = SimpleNamespace(
         all_token_ids=list(range(64)),
         block_hashes=[bytes([i]) for i in range(16)],
         num_output_placeholders=0,
         num_prompt_tokens=num_prompt_tokens,
     )
-    scheduler._unfinished_requests["req-0"] = (request, ([0],))
+    scheduler._unfinished_requests["req-0"] = (request, block_ids)
     scheduler._request_trackers["req-0"] = RequestTracker(
         req_id="req-0",
         token_len=prefill_end_tokens,
-        allocated_block_ids=([0],),
+        allocated_block_ids=block_ids,
         num_saved_tokens=prefill_end_tokens,
         token_ids=list(range(prefill_end_tokens)),
         prefill_end_tokens=prefill_end_tokens,
     )
 
 
-def _make_offload_only_output(entries, block_ids=([0],)):
+def _make_offload_only_output(entries, block_ids=([0],), two_groups=False):
+    if two_groups:
+        if len(block_ids) != 1:
+            raise ValueError("two_groups expects one attention block table")
+        block_ids = (*block_ids, [])
     return SimpleNamespace(
         finished_req_ids=set(),
         preempted_req_ids=set(),
@@ -1750,12 +1775,18 @@ def test_boundary_state_group_ids_are_remapped_to_store_projection():
     scheduler._store_group_ids = (0, 2)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 2: 1}
     scheduler._boundary_state_group_ids = frozenset({1})
-    _register_offload_request(scheduler, prefill_end_tokens=800, num_prompt_tokens=800)
+    _register_offload_request(
+        scheduler,
+        prefill_end_tokens=800,
+        num_prompt_tokens=800,
+        block_ids=([0], []),
+    )
     meta = MooncakeStoreConnectorMetadata(set(), set())
 
     scheduler._handle_boundary_state_offloads({"req-0": [(2, 7, 800)]}, meta)
 
     assert meta.requests[0].boundary_puts == [(1, 7, 800)]
+    assert meta.requests[0].block_ids == ([0], [])
 
 
 def test_resumed_prefill_claims_boundaries_past_prompt_length():
@@ -1765,8 +1796,12 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     # missing for boundaries full attention does store and no joint hit could
     # complete there.
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
-    _register_offload_request(scheduler, prefill_end_tokens=37, num_prompt_tokens=13)
-    out = _make_offload_only_output([(1, 7, 16), (1, 9, 32), (1, 11, 48)])
+    _register_offload_request(
+        scheduler, prefill_end_tokens=37, num_prompt_tokens=13, two_groups=True
+    )
+    out = _make_offload_only_output(
+        [(1, 7, 16), (1, 9, 32), (1, 11, 48)], two_groups=True
+    )
 
     meta = scheduler.build_connector_meta(out)
 
@@ -1774,15 +1809,19 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert meta.requests[0].boundary_puts == [(1, 7, 16), (1, 9, 32)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 9]
+    assert _pinned_ids(scheduler, store_job_id) == [7, 9]
 
 
 def test_boundary_state_job_pins_exact_blocks_once():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
-    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    scheduler._request_trackers["req-0"].allocated_block_ids = ([7],)
+    _register_offload_request(
+        scheduler, prefill_end_tokens=64, num_prompt_tokens=64, two_groups=True
+    )
+    scheduler._request_trackers["req-0"].allocated_block_ids = ([7], [])
     out = _make_offload_only_output(
-        [(1, 7, 16), (1, 8, 32), (1, 9, 48)], block_ids=([7],)
+        [(1, 7, 16), (1, 8, 32), (1, 9, 48)],
+        block_ids=([7],),
+        two_groups=True,
     )
 
     meta = scheduler.build_connector_meta(out)
@@ -1796,7 +1835,7 @@ def test_boundary_state_job_pins_exact_blocks_once():
     ]
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [7, 8, 9]
+    assert _pinned_ids(scheduler, store_job_id) == [7, 8, 9]
     assert [scheduler._gpu_block_pool.blocks[i].ref_cnt for i in (7, 8, 9)] == [
         1,
         1,
@@ -1856,7 +1895,7 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
     assert req_meta.block_ids == current_block_ids
     store_job_id = req_meta.store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [8, 7, 2, 6]
+    assert _pinned_ids(scheduler, store_job_id) == [8, 7, 2, 6]
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[5].ref_cnt == 0
     assert [pool.blocks[i].ref_cnt for i in (21, 22, 23, 24, 25, 26)] == [
@@ -1876,9 +1915,15 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
 
 def test_boundary_state_release_is_per_store_job():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
-    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    first = scheduler.build_connector_meta(_make_offload_only_output([(1, 7, 16)]))
-    second = scheduler.build_connector_meta(_make_offload_only_output([(1, 8, 32)]))
+    _register_offload_request(
+        scheduler, prefill_end_tokens=64, num_prompt_tokens=64, two_groups=True
+    )
+    first = scheduler.build_connector_meta(
+        _make_offload_only_output([(1, 7, 16)], two_groups=True)
+    )
+    second = scheduler.build_connector_meta(
+        _make_offload_only_output([(1, 8, 32)], two_groups=True)
+    )
     first_job_id = first.requests[0].store_job_id
     assert first_job_id is not None
     second_job_id = second.requests[0].store_job_id
@@ -1894,8 +1939,12 @@ def test_boundary_state_release_is_per_store_job():
 
 def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
-    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    first = scheduler.build_connector_meta(_make_offload_only_output([(1, 7, 16)]))
+    _register_offload_request(
+        scheduler, prefill_end_tokens=64, num_prompt_tokens=64, two_groups=True
+    )
+    first = scheduler.build_connector_meta(
+        _make_offload_only_output([(1, 7, 16)], two_groups=True)
+    )
     first_job_id = first.requests[0].store_job_id
     assert first_job_id is not None
 
@@ -1903,8 +1952,12 @@ def test_preemption_and_request_id_reuse_do_not_release_inflight_job():
     assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 1
     assert first_job_id in scheduler._pinned_saves
 
-    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
-    second = scheduler.build_connector_meta(_make_offload_only_output([(1, 8, 32)]))
+    _register_offload_request(
+        scheduler, prefill_end_tokens=64, num_prompt_tokens=64, two_groups=True
+    )
+    second = scheduler.build_connector_meta(
+        _make_offload_only_output([(1, 8, 32)], two_groups=True)
+    )
     second_job_id = second.requests[0].store_job_id
     assert second_job_id is not None
     assert second.requests[0].boundary_puts == [(1, 8, 32)]
@@ -1934,15 +1987,17 @@ def test_decode_consumer_claims_only_decode_boundary_state():
         kv_role="kv_consumer",
         save_decode_cache=True,
     )
-    _register_offload_request(scheduler, prefill_end_tokens=12, num_prompt_tokens=12)
-    out = _make_offload_only_output([(1, 7, 8), (1, 9, 16)])
+    _register_offload_request(
+        scheduler, prefill_end_tokens=12, num_prompt_tokens=12, two_groups=True
+    )
+    out = _make_offload_only_output([(1, 7, 8), (1, 9, 16)], two_groups=True)
 
     meta = scheduler.build_connector_meta(out)
 
     assert meta.requests[0].boundary_puts == [(1, 9, 16)]
     store_job_id = meta.requests[0].store_job_id
     assert store_job_id is not None
-    assert scheduler._pinned_saves[store_job_id][0] == [9]
+    assert _pinned_ids(scheduler, store_job_id) == [9]
 
 
 def test_resumed_partial_tail_uses_exact_boundary():
@@ -1959,6 +2014,7 @@ def test_resumed_partial_tail_uses_exact_boundary():
             b"h4",
         ],
         block_ids=([0, 1],),
+        two_groups=True,
     )
 
     meta = scheduler.build_connector_meta(out)
@@ -2022,6 +2078,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
         num_tokens=13,
         block_hashes=[b"h0", b"h1", b"h2"],
         block_ids=([0],),
+        two_groups=True,
     )
     pool = scheduler._gpu_block_pool
 
@@ -2031,7 +2088,7 @@ def test_partial_tail_cow_block_is_referenced_for_the_job():
     assert store_job_id is not None
     # It leads the list, as in `pop_blocks_for_free`, so that the reversed free
     # puts it last in eviction priority.
-    assert scheduler._pinned_saves[store_job_id][0] == [7]
+    assert _pinned_ids(scheduler, store_job_id) == [7]
     assert pool.blocks[0].ref_cnt == 0
     assert pool.blocks[7].ref_cnt == 1
 
@@ -2109,10 +2166,27 @@ def store_scheduler() -> MooncakeStoreScheduler:
 
 
 def _pool_kv_manager(pool: BlockPool) -> Any:
+    manager = SimpleNamespace(block_pool=pool)
     return SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers={0: manager, 1: manager, 2: manager}
+        ),
         touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
         free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
     )
+
+
+def _pinned_ids(scheduler, store_job_id, pool=None):
+    pool = pool or scheduler._gpu_block_pool
+    refs = scheduler._pinned_saves[store_job_id][0]
+    if refs and not isinstance(refs[0], tuple):
+        return refs if pool is scheduler._gpu_block_pool else []
+    return [
+        block.block_id
+        for pinned_pool, blocks in refs
+        if pinned_pool is pool
+        for block in blocks
+    ]
 
 
 def _make_offload_policy_request(

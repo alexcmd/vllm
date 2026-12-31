@@ -6,6 +6,7 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -39,6 +40,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+from .block_pins import pin_pages, unpin_pages
 
 logger = init_logger(__name__)
 
@@ -181,8 +184,8 @@ class MooncakeStoreScheduler:
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> (pool-qualified block refs, ranks yet to report completion)
+        self._pinned_saves: dict[int, tuple[list[Any], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -576,27 +579,22 @@ class MooncakeStoreScheduler:
                 )
             req_meta.store_job_id = store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
-            block_ids = [put.block_id for put in req_meta.boundary_puts or []]
-            assert NULL_BLOCK_ID not in block_ids, (
-                "A null block cannot back a boundary put"
-            )
+            selected = [
+                (put.group_id, put.block_id) for put in req_meta.boundary_puts or []
+            ]
             if req_meta.token_len_chunk:
                 # Each rank may retry from an earlier successful save offset.
-                block_ids.extend(
-                    block_id
-                    for group_id, group in enumerate(req_meta.block_ids)
+                selected.extend(
+                    (group_id, number)
+                    for group_id, ids in enumerate(req_meta.block_ids)
                     if group_id not in self._boundary_state_group_ids
-                    for block_id in group
-                    if block_id != NULL_BLOCK_ID
+                    for number in ids
+                    if number != NULL_BLOCK_ID
                 )
-            # An aligned boundary block may also be present in the request's
-            # block table. Take and release exactly one reference per block.
-            block_ids = list(dict.fromkeys(block_ids))
-            assert NULL_BLOCK_ID not in block_ids
-            if not block_ids:
-                continue
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            kv_cache_manager.touch_block_ids(block_ids)
+            # Take one reference per physical block, including aligned boundaries.
+            if selected:
+                pins = pin_pages(kv_cache_manager, self._store_group_ids, selected)
+                self._pinned_saves[store_job_id] = (pins, self._num_workers)
 
     def register_finished_lookahead_save(
         self,
@@ -698,10 +696,6 @@ class MooncakeStoreScheduler:
             ),
             *mamba_puts,
         ]
-        pinned_block_ids = list(
-            dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
-        )
-
         kv_cache_manager = self._kv_cache_manager
         assert kv_cache_manager is not None, (
             "KVCacheManager must be bound before a finish-time handoff"
@@ -709,8 +703,12 @@ class MooncakeStoreScheduler:
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        kv_cache_manager.touch_block_ids(pinned_block_ids)
+        pins = pin_pages(
+            kv_cache_manager,
+            self._store_group_ids,
+            [(put.group_id, put.block_id) for put in req_meta.boundary_puts],
+        )
+        self._pinned_saves[store_job_id] = (pins, self._num_workers)
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -800,17 +798,17 @@ class MooncakeStoreScheduler:
             if pinned is None:
                 # The job referenced no blocks, so nothing was recorded for it.
                 continue
-            block_ids, remaining = pinned
+            refs, remaining = pinned
             remaining -= count
             if remaining > 0:
-                self._pinned_saves[store_job_id] = (block_ids, remaining)
+                self._pinned_saves[store_job_id] = (refs, remaining)
                 continue
             assert remaining == 0, (
                 f"store job {store_job_id} reported by too many ranks"
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            kv_cache_manager.free_block_ids(reversed(block_ids))
+            unpin_pages(refs)
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

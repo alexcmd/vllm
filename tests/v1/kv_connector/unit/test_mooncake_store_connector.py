@@ -72,6 +72,17 @@ from .utils import (
 )
 
 
+def _pool_kv_manager(pool: BlockPool) -> Any:
+    manager = SimpleNamespace(block_pool=pool)
+    return SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers={0: manager, 1: manager, 2: manager}
+        ),
+        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
+        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    )
+
+
 def _make_vllm_config():
     return create_vllm_config(
         kv_connector="MooncakeStoreConnector",
@@ -1476,10 +1487,7 @@ def test_finish_during_prefill_saves_only_completed_kv(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
-    )
+    kv_mgr = _pool_kv_manager(pool)
     connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(2)
     block_ids = ([b.block_id for b in owned],)
@@ -1597,10 +1605,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             kv_config,
         )
     pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
-    )
+    kv_mgr = _pool_kv_manager(pool)
     connector.bind_kv_cache_manager(kv_mgr)
     owned = pool.get_new_blocks(3)
     block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
