@@ -1913,6 +1913,58 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
     assert [pool.blocks[i].ref_cnt for i in (8, 7, 2, 6)] == [0, 0, 0, 0]
 
 
+def test_store_job_pins_rebound_hisparse_host_pool():
+    from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_manager
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+
+    manager = make_hisparse_kv_cache_manager(4, host_num_blocks=4)
+    host_manager = manager.coordinator.single_type_managers[0]
+    assert isinstance(host_manager, HiSparseHostManager)
+    host = host_manager.block_pool
+    device = manager.block_pool
+    assert host is not device
+    assert host.blocks[1].ref_cnt == 0
+    assert device.blocks[1].ref_cnt == 0
+
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_both",
+        ),
+    )
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
+        "scheduler.LookupKeyClient",
+        return_value=_StubLookupClient(hit_tokens=0),
+    ):
+        scheduler = MooncakeStoreScheduler(config, manager.kv_cache_config)
+    scheduler.bind_kv_cache_manager(manager)
+    assert scheduler._store_group_ids == (0,)
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=16,
+        block_ids=([1],),
+        block_hashes=[],
+        can_save=True,
+        boundary_puts=[],
+    )
+
+    scheduler._reference_save_blocks([req_meta])
+
+    store_job_id = req_meta.store_job_id
+    assert store_job_id is not None
+    assert host.blocks[1].ref_cnt == 1
+    assert device.blocks[1].ref_cnt == 0
+
+    scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
+
+    assert host.blocks[1].ref_cnt == 0
+    assert device.blocks[1].ref_cnt == 0
+    assert store_job_id not in scheduler._pinned_saves
+
+
 def test_boundary_state_release_is_per_store_job():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     _register_offload_request(
