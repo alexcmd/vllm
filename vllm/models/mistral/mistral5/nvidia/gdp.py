@@ -50,6 +50,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral5.nvidia import gdp_prefill_sm90
 from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
@@ -921,6 +922,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
         )
 
+    def _neg_exp_a(self) -> torch.Tensor:
+        return -self.A_log.float().exp()
+
     def _gates(
         self, decay: torch.Tensor, beta_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -998,6 +1002,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         dimensions, so only the first such layer runs the batches. The runs also
         put the prefill's memory in the profile.
 
+        On SM90, `gdp_prefill_sm90` compiles its own kernels here, Cake's included.
+
         cuDNN's graphs, about 1 ms to build per (tokens, sequences), are not
         warmed up: they are keyed by the number of rows of the state pool, which
         is allocated after the profile run.
@@ -1005,6 +1011,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         The q, k and v are views of `mixed_qkv` as in `_forward_core`: the strides
         are part of cuDNN's graph.
         """
+        if gdp_prefill_sm90.enabled() and not self.prefills_in_cudnn:
+            q, k, v = self._split_qkv(mixed_qkv)
+            gdp_prefill_sm90.warm_up(
+                q,
+                k,
+                v,
+                decay,
+                self._beta_logits(beta),
+                self._neg_exp_a(),
+                self.dt_bias,
+                self.decay_lower_bound,
+                self.get_state_dtype()[1],
+            )
+            return
         if not self.prefills_in_cudnn:
             return
         num_tokens = mixed_qkv.shape[0]
@@ -1243,6 +1263,24 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     self._forward_non_spec(
                         metadata, mixed_qkv, decay, beta, core_output
                     )
+            elif (
+                has_non_spec
+                and metadata.is_spec_prefix_contiguous
+                and gdp_prefill_sm90.enabled()
+            ):
+                # The windows lead and the prefills follow: views of both, where
+                # the branch below gathers and scatters every tensor by index.
+                num_spec = metadata.num_spec_decode_tokens
+                core_output[:num_spec] = self._forward_spec(
+                    metadata, mixed_qkv[:num_spec], decay[:num_spec], beta[:num_spec]
+                )
+                self._forward_non_spec(
+                    metadata,
+                    mixed_qkv[num_spec:num_written],
+                    decay[num_spec:num_written],
+                    beta[num_spec:num_written],
+                    core_output[num_spec:num_written],
+                )
             else:
                 # Without other tokens, the windows lead and any rest is
                 # CUDA-graph padding.
@@ -1503,6 +1541,25 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                             checkpoint, metadata.num_prefills
                         ),
                     )
+                return
+            if gdp_prefill_sm90.enabled():
+                # The SM90 counterpart: also in the pool, in Cake's kernel.
+                gdp_prefill_sm90.gated_delta_net_prefill_sm90(
+                    q[num_decode_tokens:],
+                    k[num_decode_tokens:],
+                    v[num_decode_tokens:],
+                    decay[num_decode_tokens:],
+                    beta_logits[num_decode_tokens:],
+                    self._neg_exp_a(),
+                    self.dt_bias,
+                    self.decay_lower_bound,
+                    ssm_state,
+                    prefill_indices,
+                    prefill_has_state,
+                    prefill_starts,
+                    metadata.prefill_query_start_loc_cpu,
+                    output[num_decode_tokens:],
+                )
                 return
             initial_state = ssm_state[prefill_indices]
             initial_state[~prefill_has_state] = 0
