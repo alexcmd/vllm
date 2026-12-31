@@ -15,6 +15,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseDeviceManager,
     HiSparseHotManager,
@@ -45,7 +46,11 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     create_kv_cache_views,
 )
-from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
+from vllm.v1.worker.utils import (
+    _block_size_is_supported,
+    allocate_kv_cache,
+    select_common_block_size,
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -106,17 +111,40 @@ def _largest_exact_kernel_block_size(
     backends: list[type["AttentionBackend"]],
     specs: list[MLAAttentionSpec],
 ) -> int:
-    """Largest exact kernel page all backends accept, as a multiple of block_size."""
-    sizes: set[int] | None = None
-    for backend, spec in zip(backends, specs, strict=True):
-        exact = {
-            size
-            for size in backend.get_supported_kernel_block_sizes(spec)
-            if isinstance(size, int)
-        }
-        sizes = exact if sizes is None else sizes & exact
-    return max(
-        (size for size in sizes or () if size % block_size == 0), default=block_size
+    """Largest declared compatible kernel page in either size direction."""
+    if block_size <= 0:
+        raise ValueError("HiSparse block size must be positive")
+    if not backends:
+        return block_size
+    supported_sizes = [
+        backend.get_supported_kernel_block_sizes(spec)
+        for backend, spec in zip(backends, specs, strict=True)
+    ]
+    multiple_bases = [
+        size.base
+        for sizes in supported_sizes
+        for size in sizes
+        if isinstance(size, MultipleOf)
+    ]
+    if any(base <= 0 for base in multiple_bases):
+        raise ValueError("HiSparse MultipleOf base must be positive")
+    declared = {block_size} | {
+        size
+        for sizes in supported_sizes
+        for size in sizes
+        if isinstance(size, int)
+        and size > 0
+        and (size % block_size == 0 or block_size % size == 0)
+    }
+    for size in sorted(declared, reverse=True):
+        if _block_size_is_supported(supported_sizes, size):
+            return size
+    details = "; ".join(
+        f"{backend.get_name()}: {sizes}"
+        for backend, sizes in zip(backends, supported_sizes, strict=True)
+    )
+    raise ValueError(
+        f"No compatible declared kernel block size for {block_size} ({details})"
     )
 
 
