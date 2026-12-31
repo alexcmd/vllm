@@ -24,6 +24,41 @@ _HISPARSE_OP_NAMES = (
 )
 
 
+def _gather_rows_as_words(
+    source: torch.Tensor, destination: torch.Tensor, rows: torch.Tensor
+) -> bool:
+    """Copy whole rows as 16- or 8-byte words straight into `destination`.
+
+    Indexing a byte-typed cache makes PyTorch move one byte per element and then
+    copy the result again. Blocks of `source` may be apart (other layers' pages
+    sit between them). Returns False, copying nothing, when the layout does not
+    allow wider words.
+    """
+    row_bytes = source.shape[-1] * source.element_size()
+    if (
+        source.stride(-1) != 1
+        or destination.stride(-1) != 1
+        or destination.shape != (rows.numel(), row_bytes // destination.element_size())
+        or destination.shape[-1] * destination.element_size() != row_bytes
+    ):
+        return False
+    for dtype, size in ((torch.complex128, 16), (torch.int64, 8)):
+        if row_bytes % size == 0 and all(
+            tensor.data_ptr() % size == 0
+            and tensor.storage_offset() * tensor.element_size() % size == 0
+            and all(s * tensor.element_size() % size == 0 for s in tensor.stride()[:-1])
+            for tensor in (source, destination)
+        ):
+            block_size = source.shape[1]
+            torch.ops.aten.index.Tensor_out(
+                source.view(dtype),
+                [rows // block_size, rows % block_size],
+                out=destination.view(dtype),
+            )
+            return True
+    return False
+
+
 class HiSparseBackend:
     supports_shared_host_pool = False
     stats_dtype = torch.uint64
@@ -77,6 +112,8 @@ class HiSparseBackend:
     ) -> None:
         """Copy device rows into staging without changing their payload format."""
         rows = row_ids.to(torch.long).clamp_min(0)
+        if _gather_rows_as_words(source, destination, rows):
+            return
         block_size = source.shape[1]
         payload = source[rows // block_size, rows % block_size]
         if payload.dtype != destination.dtype:
