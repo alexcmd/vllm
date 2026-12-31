@@ -1,0 +1,228 @@
+--- /dev/null
++++ b/vllm/dq_timing.py
+@@ -0,0 +1,68 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Process-local aggregates written only by the scheduler thread."""
++from collections import Counter
++
++enabled = False
++counts = Counter()
++times = []
++lookups = None
++
++
++def observe(client, state, now, signature):
++    global lookups
++    lookups = client._lookups
++    if state is None:
++        counts["new_visit"] += 1
++        return
++    if state.signature != signature:
++        counts["signature_change"] += 1
++        return
++    finished = state.completed_at
++    if finished is None:
++        counts["not_completed"] += 1
++        return
++    age = max(0.0, now - finished)
++    expired = age > client._lookup_ttl_s
++    if state.result is not None:
++        counts["cached_expired" if expired else "cached_revisit"] += 1
++        return
++    if state.future.cancelled():
++        status = "cancelled"
++    elif state.future.done():
++        error = state.future.exception()
++        if isinstance(error, client._LookupExpired):
++            status = "queue_expired"
++        elif error is not None:
++            status = "rpc_error"
++        else:
++            status = "ok"
++    else:
++        return
++    elapsed = max(0.0, finished - state.deadline + client._lookup_timeout_s)
++    counts["first_" + status] += 1
++    if len(times) < 512:
++        times.append((status, round(elapsed*1000, 3), round(age*1000, 3), expired))
++    else:
++        counts["overflow"] += 1
++
++
++def flush(on, logger, now, pending):
++    global enabled, lookups
++    if enabled:
++        states = Counter()
++        for request in pending:
++            entry = lookups.get(request.request_id) if lookups is not None else None
++            if entry is None:
++                states["absent"] += 1
++            elif entry.result is not None:
++                states["cached"] += 1
++            elif entry.completed_at is not None:
++                states["completed_unread"] += 1
++            else:
++                states["pending"] += 1
++        logger.info("DQ_TIMING %s", (now, dict(counts), dict(states), times.copy()))
++    if not on:
++        lookups = None
++    counts.clear()
++    times.clear()
++    enabled = on
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py
+@@ -19,6 +19,7 @@
+ import socket
+ import threading
+ import time
++import vllm.dq_timing as dq_timing
+ from collections.abc import Callable, Mapping, Sequence
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from contextlib import AbstractContextManager
+@@ -3209,6 +3210,8 @@
+         now = time.monotonic()
+         signature = _lookup_signature(num_tokens, block_hashes)
+         state = self._lookups.get(req_id)
++        if dq_timing.enabled and non_block:
++            dq_timing.observe(self, state, now, signature)
+         if state is not None and (
+             state.signature != signature
+             or (
+@@ -3221,6 +3224,8 @@
+         if state is None:
+             # Only new lookups are gated; pending ones are bounded by deadline.
+             if not self.circuit_breaker.allow():
++                if dq_timing.enabled:
++                    dq_timing.counts["breaker_bypass"] += 1
+                 return MooncakeLookupResult(0)
+             deadline = now + self._lookup_timeout_s
+             state = LookupState(
+@@ -3231,6 +3236,8 @@
+                 deadline=deadline,
+             )
+             self._lookups[req_id] = state
++            if dq_timing.enabled:
++                dq_timing.counts["submitted"] += 1
+         if state.result is None:
+             remaining_s = state.deadline - time.monotonic()
+             if non_block and not state.future.done() and remaining_s > 0:
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3,6 +3,7 @@
+ import os
+ import itertools
+ import time
++import vllm.dq_timing as dq_timing
+ from collections import defaultdict, deque
+ from collections.abc import Iterable, Sequence
+ from dataclasses import replace
+@@ -1188,6 +1189,13 @@
+         if self.lora_config and self.ec_connector is not None:
+             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+ 
++        dq_track = self._dq_on and bool(self.deferred_waiting)
++        if self._dq_on:
++            dq_timing.counts["steps"] += 1
++        if dq_track:
++            dq_timing.counts["steps_with_deferred"] += 1
++            if preempted_reqs or self._pause_state == PauseState.PAUSED_ALL:
++                dq_timing.counts["preempted_or_paused"] += 1
+         # Next, schedule the WAITING requests.
+         stopped_on_kv = bool(preempted_reqs)
+         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+@@ -1244,12 +1252,18 @@
+                     # only, which take neither until their KV has arrived.
+                     request_queue = self.async_kv_waiting
+                 else:
++                    if dq_track:
++                        dq_timing.counts["slots" if num_running >= self.max_num_active_reqs else "tokens"] += 1
+                     break
+                 if not request_queue or (
+                     not loads_only and input_budget <= draft_slots
+                 ):
++                    if dq_track:
++                        dq_timing.counts["no_queue" if not request_queue else "input_budget"] += 1
+                     break
+ 
++                if dq_track:
++                    dq_timing.counts["head_visits"] += 1
+                 request = request_queue.peek_request()
+                 request_id = request.request_id
+ 
+@@ -1498,6 +1512,8 @@
+                     # Past an async KV load limit, or needs a running slot while none
+                     # is free. It waits at the head of its queue; others may admit.
+                     if request_queue is not self.async_kv_waiting:
++                        if dq_track:
++                            dq_timing.counts["load_limit"] += 1
+                         break
+                     take_async_kv = False
+                     continue
+@@ -1512,6 +1528,8 @@
+                 ):
+                     # DP prefill balancing: defer this step's local prefill
+                     # compute to a cadence-aligned step.
++                    if dq_track:
++                        dq_timing.counts["cadence"] += 1
+                     break
+                 else:
+                     request_token_budget = min(token_budget, input_budget - draft_slots)
+@@ -1547,6 +1565,8 @@
+                         ):
+                             if padded_num_tokens > request_token_budget:
+                                 # Prefer to not schedule than schedule un-padded.
++                                if dq_track:
++                                    dq_timing.counts["draft_padding"] += 1
+                                 break
+                             num_new_tokens = padded_num_tokens
+                             pad_spec_decode = True
+@@ -1563,6 +1583,8 @@
+                     ):
+                         # If chunked_prefill is disabled,
+                         # we can stop the scheduling here.
++                        if dq_track:
++                            dq_timing.counts["chunking_off"] += 1
+                         break
+ 
+                     num_new_tokens = min(num_new_tokens, request_token_budget)
+@@ -1577,6 +1599,8 @@
+                             num_external_computed_tokens,
+                         )
+                         if num_new_tokens == 0:
++                            if dq_track:
++                                dq_timing.counts["alignment"] += 1
+                             break
+                         if (
+                             pad_spec_decode
+@@ -1708,6 +1732,8 @@
+                     if request.has_encoder_inputs and not self.is_encoder_decoder:
+                         self.encoder_cache_manager.free(request)
+                     stopped_on_kv = True
++                    if dq_track:
++                        dq_timing.counts["allocation"] += 1
+                     break
+ 
+                 if num_recyclable_hit_blocks:
+@@ -1799,6 +1825,8 @@
+                     continue
+ 
+                 request = request_queue.pop_request()
++                if dq_track:
++                    dq_timing.counts["admitted"] += 1
+                 self.deferred_waiting.discard(request)
+                 self.running.append(request)
+                 if num_external_computed_tokens > 0:
+@@ -4006,6 +4034,13 @@
+         if self._dq_path and time.monotonic() >= self._dq_tick:
+             self._dq_tick = time.monotonic() + 0.98
+             self._dq_on = os.path.isfile(self._dq_path)
++            if self._dq_on or dq_timing.enabled:
++                dq_timing.flush(
++                    self._dq_on, logger, time.time(),
++                    (r for r in self.deferred_waiting
++                     if self._dq_last.get(id(r)) == "lookup_pending"
++                     and r.status != RequestStatus.WAITING_FOR_REMOTE_KVS),
++                )
+             if self._dq_on:
+                 totals = defaultdict(int)
+                 last = {}
