@@ -91,13 +91,12 @@ def _conv(
             xp = x_ptr + (q_start + t) * stride_x_tok + c
             xv = tl.load(xp, m, 0.0)
             tl.store(base + (2 + t) * stride_cs_tok, xv, m)
-            # Products and accumulation order match `_causal_conv1d_update_kernel`
-            # bitwise.
+            # FP32 products match `_causal_conv1d_update_kernel` accumulation bitwise.
             acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            acc += s0 * w0
-            acc += s1 * w1
-            acc += s2 * w2
-            acc += xv * w3
+            acc += s0.to(tl.float32) * w0.to(tl.float32)
+            acc += s1.to(tl.float32) * w1.to(tl.float32)
+            acc += s2.to(tl.float32) * w2.to(tl.float32)
+            acc += xv.to(tl.float32) * w3.to(tl.float32)
             acc = acc / (1 + tl.exp(-acc))
             if SPLIT_KV:
                 _store_split_qkv(

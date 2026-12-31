@@ -19,6 +19,7 @@ from vllm.models.mistral.common.layer_pattern import (
 from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
     pick_geometry,
 )
+from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import gdn_decode_prep
 from vllm.models.mistral.mistral5.nvidia.indexer import packed_hybrid_block_size
 from vllm.models.mistral.mistral5.nvidia.model import (
     map_mistral5_weight_name,
@@ -1124,3 +1125,178 @@ def test_mistral5_mxfp4_experts_backend(
     )
     moe_config = make_dummy_moe_config(activation=MoEActivation.CLAMPED_RELU2_NO_MUL)
     assert select_deepseek_v4_mxfp4_moe_backend(moe_config)[0].value == backend
+
+
+def _single_window_gdn_fp32_reference(
+    mixed_qkv,
+    conv_state,
+    conv_weight,
+    state_indices,
+    query_start_loc,
+    num_accepted_tokens,
+    kv_out,
+    num_heads,
+    num_householder,
+    k_heads,
+    k_head_dim,
+    v_head_dim,
+):
+    slot = int(state_indices[0])
+    start = int(query_start_loc[0])
+    end = int(query_start_loc[1])
+    offset = int(num_accepted_tokens[0]) - 1
+    original = mixed_qkv.clone()
+    expected_mixed = original.clone()
+    expected_state = conv_state.clone()
+    expected_k = torch.empty_like(kv_out[0]) if kv_out is not None else None
+    expected_v = torch.empty_like(kv_out[1]) if kv_out is not None else None
+    k_flat = expected_k.view(end - start, -1) if kv_out is not None else None
+    v_flat = expected_v.view(end - start, -1) if kv_out is not None else None
+    q_dim = k_heads * k_head_dim
+    k_dim = q_dim * num_householder
+    weights = conv_weight.float()
+    s0 = conv_state[slot, :, offset].float()
+    s1 = conv_state[slot, :, offset + 1].float()
+    s2 = conv_state[slot, :, offset + 2].float()
+    # Match the kernel's initial s1/s2 stores before the token loop.
+    expected_state[slot, :, 0] = conv_state[slot, :, offset + 1]
+    expected_state[slot, :, 1] = conv_state[slot, :, offset + 2]
+
+    for token in range(start, end):
+        xv = original[token].float()
+        acc = torch.zeros_like(xv)
+        acc = torch.addcmul(acc, s0, weights[:, 0])
+        acc = torch.addcmul(acc, s1, weights[:, 1])
+        acc = torch.addcmul(acc, s2, weights[:, 2])
+        acc = torch.addcmul(acc, xv, weights[:, 3])
+        actual = (acc / (1 + torch.exp(-acc))).to(mixed_qkv.dtype)
+        expected_state[slot, :, 2 + token - start] = original[token]
+        if kv_out is None:
+            expected_mixed[token] = actual
+        else:
+            expected_mixed[token, :q_dim] = actual[:q_dim]
+            for channel in range(q_dim, mixed_qkv.shape[1]):
+                if channel < q_dim + k_dim:
+                    index = channel - q_dim
+                    offset_k = (
+                        ((index // k_head_dim) % num_householder)
+                        * (k_heads * k_head_dim)
+                        + (index // (num_householder * k_head_dim)) * k_head_dim
+                        + index % k_head_dim
+                    )
+                    k_flat[token - start, offset_k] = actual[channel]
+                else:
+                    index = channel - q_dim - k_dim
+                    offset_v = (
+                        ((index // v_head_dim) % num_householder)
+                        * (num_heads * v_head_dim)
+                        + (index // (num_householder * v_head_dim)) * v_head_dim
+                        + index % v_head_dim
+                    )
+                    v_flat[token - start, offset_v] = actual[channel]
+        s0, s1, s2 = s1, s2, xv
+
+    return expected_mixed, expected_state, expected_k, expected_v
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+@pytest.mark.parametrize("num_tokens", [1, 25])
+@pytest.mark.parametrize("split_kv", [False, True])
+def test_gdn_decode_prep_bf16_product_rounding(num_tokens, split_kv):
+    # BF16 rounds 2.1796875 to 2.1875; FP32 leaves -2^-7 before SiLU.
+    num_heads = 2
+    num_householder = 2
+    k_heads = 2
+    k_head_dim = 2
+    v_head_dim = 3
+    dim = 24
+    hidden = 4
+    dtype = torch.bfloat16
+    device = current_platform.device_type
+    generator = torch.Generator(device=device).manual_seed(17)
+    mixed_qkv = torch.randn(
+        num_tokens, dim, generator=generator, device=device, dtype=torch.float32
+    ).to(dtype)
+    mixed_qkv[0] = 1.453125
+    conv_weight = torch.zeros(dim, 4, device=device, dtype=dtype)
+    conv_weight[:, 0] = 1
+    conv_weight[:, 1] = 0.25
+    conv_weight[:, 2] = -0.5
+    conv_weight[:, 3] = 1.5
+    conv_state = torch.randn(
+        2,
+        dim,
+        num_tokens + 2,
+        generator=generator,
+        device=device,
+        dtype=torch.float32,
+    ).to(dtype)
+    offset = num_tokens - 1
+    conv_state[1, :, offset] = -2.1875
+    conv_state[1, :, offset + 1 : offset + 3] = 0
+    state_indices = torch.tensor([1], device=device, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_tokens], device=device, dtype=torch.int32)
+    num_accepted_tokens = torch.tensor([num_tokens], device=device, dtype=torch.int32)
+    hidden_states = torch.zeros(num_tokens, hidden, device=device, dtype=dtype)
+    decay_beta_weight = torch.zeros(
+        num_heads * (1 + num_householder), hidden, device=device, dtype=dtype
+    )
+
+    kv_out = None
+    if split_kv:
+        kv_out = (
+            torch.empty(
+                num_tokens,
+                num_householder,
+                k_heads,
+                k_head_dim,
+                device=device,
+                dtype=dtype,
+            ),
+            torch.empty(
+                num_tokens,
+                num_householder,
+                num_heads,
+                v_head_dim,
+                device=device,
+                dtype=dtype,
+            ),
+        )
+
+    expected = _single_window_gdn_fp32_reference(
+        mixed_qkv,
+        conv_state,
+        conv_weight,
+        state_indices,
+        query_start_loc,
+        num_accepted_tokens,
+        kv_out,
+        num_heads,
+        num_householder,
+        k_heads,
+        k_head_dim,
+        v_head_dim,
+    )
+    decay, beta = gdn_decode_prep(
+        mixed_qkv,
+        conv_state,
+        conv_weight,
+        state_indices,
+        hidden_states,
+        decay_beta_weight,
+        num_heads=num_heads,
+        num_householder=num_householder,
+        null_block_id=0,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
+        kv_out=kv_out,
+    )
+
+    expected_mixed, expected_state, expected_k, expected_v = expected
+    torch.testing.assert_close(mixed_qkv, expected_mixed, rtol=0, atol=0)
+    torch.testing.assert_close(conv_state, expected_state, rtol=0, atol=0)
+    if split_kv:
+        torch.testing.assert_close(kv_out[0], expected_k, rtol=0, atol=0)
+        torch.testing.assert_close(kv_out[1], expected_v, rtol=0, atol=0)
+    assert torch.count_nonzero(decay) == 0
+    assert torch.count_nonzero(beta) == 0
