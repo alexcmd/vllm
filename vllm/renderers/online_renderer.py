@@ -462,6 +462,9 @@ class OnlineRenderer:
                 else None
             ),
         )
+        if self.renderer.is_mistral_tokenizer:
+            from m5_native import mistral_parts
+            messages = mistral_parts(messages)
         _, engine_inputs = await self.preprocess_chat(
             request,
             messages,

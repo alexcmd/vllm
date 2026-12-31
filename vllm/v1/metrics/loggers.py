@@ -1332,28 +1332,28 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         for n_param in iteration_stats.n_params_iter:
             self.histogram_n_request[engine_idx].observe(n_param)
         for ttft in iteration_stats.time_to_first_tokens_iter:
-            self.histogram_time_to_first_token[engine_idx].observe(ttft)
+            self.histogram_time_to_first_token[engine_idx].observe(max(0.0, ttft))
         for itl in iteration_stats.inter_token_latencies_iter:
-            self.histogram_inter_token_latency[engine_idx].observe(itl)
+            self.histogram_inter_token_latency[engine_idx].observe(max(0.0, itl))
 
         for finished_request in iteration_stats.finished_requests:
             self.counter_request_success[finished_request.finish_reason][
                 engine_idx
             ].inc()
             self.histogram_e2e_time_request[engine_idx].observe(
-                finished_request.e2e_latency
+                max(0.0, finished_request.e2e_latency)
             )
             self.histogram_queue_time_request[engine_idx].observe(
-                finished_request.queued_time
+                max(0.0, finished_request.queued_time)
             )
             self.histogram_prefill_time_request[engine_idx].observe(
-                finished_request.prefill_time
+                max(0.0, finished_request.prefill_time)
             )
             self.histogram_inference_time_request[engine_idx].observe(
-                finished_request.inference_time
+                max(0.0, finished_request.inference_time)
             )
             self.histogram_decode_time_request[engine_idx].observe(
-                finished_request.decode_time
+                max(0.0, finished_request.decode_time)
             )
             self.histogram_request_num_preemptions[engine_idx].observe(
                 finished_request.num_preemptions

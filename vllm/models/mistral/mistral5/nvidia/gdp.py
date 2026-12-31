@@ -49,7 +49,8 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
+from vllm.models.mistral.mistral5.nvidia import gdp_recur_sm90
 from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
@@ -111,7 +112,8 @@ except ImportError:
 else:
     _HAS_CAKE_GDP = True
     # Released FlashInfer cannot clamp the log decay in-kernel; layers with a
-    # decay lower bound then run FLA's recurrent kernel instead.
+    # decay lower bound then run `gdp_recur_sm90`'s kernel on SM90 and FLA's
+    # recurrent kernel elsewhere.
     _CAKE_HAS_DECAY_LOWER_BOUND = (
         "decay_lower_bound"
         in inspect.signature(cake_gated_delta_product_mtp).parameters
@@ -629,12 +631,14 @@ def _warmup_prefill_shapes(
 
 
 def compute_log_decay(
-    a_log: torch.Tensor,
+    neg_exp_a: torch.Tensor,
     decay: torch.Tensor,
     dt_bias: torch.Tensor,
     lower_bound: float | None,
 ) -> torch.Tensor:
-    log_decay = -a_log.float().exp() * F.softplus(decay.float() + dt_bias)
+    """`max(neg_exp_a * softplus(decay + dt_bias), lower_bound)` in float32, where
+    `neg_exp_a` is `-exp(A_log)`."""
+    log_decay = neg_exp_a * F.softplus(decay.float() + dt_bias)
     if lower_bound is not None:
         log_decay = log_decay.clamp_min(lower_bound)
     return log_decay
@@ -666,12 +670,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # Decodes are windows of one token, speculative ones of 1 + num_spec,
         # verified with a state slot per token as vLLM's other linear-attention
-        # mixers do. FLA's recurrent kernel runs the widths Cake doesn't.
+        # mixers do. `gdp_recur_sm90` comes before Cake where it serves the layer,
+        # and FLA's recurrent kernel runs the widths that neither does.
         self.cake_windows = {
             width
             for width in {1, 1 + self.num_spec}
             if self._cake_supports_windows(width)
         }
+        self.sm90_gdp_windows = self._load_sm90_recurrence()
         self.vllm_config = vllm_config
         self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
             vllm_config, self.prefills_in_cudnn
@@ -743,6 +749,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(torch.empty(self.local_v_heads, dtype=torch.float32))
         set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
+        # -exp(A_log) for `_gates`, set after every load.
+        self.neg_exp_a: torch.Tensor | None = None
         self.o_norm = RMSNormGated(
             self.output_dim // tp_size,
             eps=config.rms_norm_eps,
@@ -881,11 +889,43 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
         )
 
+    def _load_sm90_recurrence(self) -> frozenset[int]:
+        """The window widths that decode in `gdp_recur_sm90`'s kernel, none if it does
+        not serve this layer. Builds the programs of the layer's own widths now: a
+        CUDA graph capture cannot load modules."""
+        _, state_dtype = self.get_state_dtype()
+        if not gdp_recur_sm90.enabled() or not gdp_recur_sm90.supported(
+            self.num_householder,
+            self.head_k_dim,
+            self.head_v_dim,
+            self.local_k_heads,
+            self.local_v_heads,
+            self.model_config.dtype,
+            state_dtype,
+        ):
+            return frozenset()
+        gdp_recur_sm90.precompile(
+            {1, 1 + self.num_spec} & gdp_recur_sm90.WINDOWS,
+            self.local_v_heads,
+            self.max_num_seqs,
+            torch.device("cuda", torch.accelerator.current_device_index()),
+        )
+        logger.info_once("GDP decodes run the SM90 recurrence kernel")
+        return gdp_recur_sm90.WINDOWS
+
+    def process_weights_after_loading(self) -> None:
+        # Every load path ends here, kernel-format reloads included. The refill
+        # keeps the tensor's address, so CUDA graphs read the new values.
+        refill_derived(self, "neg_exp_a", -self.A_log.detach().float().exp())
+
     def _gates(
         self, decay: torch.Tensor, beta_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The log decays and update strengths of the FLA and cuDNN kernels."""
-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
+        neg_exp_a = self.neg_exp_a
+        if neg_exp_a is None:
+            neg_exp_a = -self.A_log.float().exp()
+        g = compute_log_decay(neg_exp_a, decay, self.dt_bias, self.decay_lower_bound)
         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
         return g, beta_logits.float().sigmoid()
 
@@ -1057,7 +1097,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             return False
         return (
             self.conv_kernel_size == 4
-            and (1 + self.num_spec) in self.cake_windows
+            and (1 + self.num_spec) in self.cake_windows | self.sm90_gdp_windows
             and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT
@@ -1201,7 +1241,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 if has_non_spec:
                     rows = metadata.non_spec_token_indx
                     assert rows is not None, "A mixed batch needs its token indices"
-                    non_spec_output = core_output.new_empty(core_output[rows].shape)
+                    non_spec_output = core_output.new_empty(
+                        rows.numel(), *core_output.shape[1:]
+                    )
                     self._forward_non_spec(
                         metadata,
                         mixed_qkv[rows],
@@ -1287,13 +1329,32 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         num_accepted_tokens: torch.Tensor | None,
         output: torch.Tensor,
     ) -> None:
-        """The delta rule over convolved windows of tokens, in Cake when it runs
-        their width and every window is full. Ragged windows, where a proposer
-        drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
-        Updates their slots and writes their outputs in place. `beta_logits` are
-        [tokens, heads, householder]."""
+        """The delta rule over convolved windows of tokens, in the SM90 kernel where
+        it serves the layer, else in Cake when it runs their width and every window
+        is full. Ragged windows, where a proposer drafted fewer tokens, then take
+        FLA, which reads them from `query_start_loc` like the SM90 kernel. Updates
+        their slots and writes their outputs in place. `beta_logits` are [tokens,
+        heads, householder]."""
         q, k, v = self._split_qkv(mixed_qkv)
         ssm_state = self.kv_cache[1]
+        if state_indices.shape[1] in self.sm90_gdp_windows:
+            gdp_recur_sm90.gdp_recurrence(
+                q,
+                k,
+                v,
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+                ssm_state,
+                state_indices,
+                query_start_loc,
+                num_accepted_tokens,
+                NULL_BLOCK_ID,
+                output,
+            )
+            return
         if (
             state_indices.shape[1] in self.cake_windows
             and mixed_qkv.shape[0] == state_indices.numel()

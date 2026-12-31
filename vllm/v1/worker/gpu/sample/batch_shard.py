@@ -652,6 +652,9 @@ def _gather_logprobs_tensors(
             lp.logprob_token_ids.shape[1],
             BLOCK_SIZE=block_size,
         )
+    else:
+        send_ids_ranks.zero_()
+        send_logprobs.fill_(-float("inf"))
 
     gathered_ids_ranks = tensor_model_parallel_all_gather(send_ids_ranks, dim=0)
     gathered_logprobs = tensor_model_parallel_all_gather(send_logprobs, dim=0)

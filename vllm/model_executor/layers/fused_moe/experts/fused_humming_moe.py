@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -149,6 +150,46 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
 
     logger.info_once(f"Using {gemm_type} gemm for humming moe")  # noqa
     return gemm_type
+
+
+def _is_humming_adaptive_enabled() -> bool:
+    """Whether HummingIndexedExperts dynamically switches to GROUPED_CONTIGUOUS
+    for large prefill batches (`M >= VLLM_M5_HUMMING_GROUPED_MIN_TOKENS`) on
+    the exact same shared expert weight tensors (0 B extra weight VRAM).
+
+    Explicit `VLLM_HUMMING_MOE_GEMM_TYPE` overrides (anything other than unset
+    or 'auto') take precedence and disable adaptive switching.
+    """
+    env_gemm_type: str | None = envs.VLLM_HUMMING_MOE_GEMM_TYPE
+    if env_gemm_type is not None and env_gemm_type.lower() != "auto":
+        return False
+    raw = os.environ.get("VLLM_M5_HUMMING_ADAPTIVE", "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _humming_grouped_min_tokens() -> int:
+    raw = os.environ.get("VLLM_M5_HUMMING_GROUPED_MIN_TOKENS", "257").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid VLLM_M5_HUMMING_GROUPED_MIN_TOKENS=%r; using default 257",
+            raw,
+        )
+        return 257
+
+
+def _humming_max_workspace_bytes() -> int:
+    raw = os.environ.get("VLLM_M5_HUMMING_MAX_WORKSPACE_MIB", "600").strip()
+    try:
+        mib = max(64, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid VLLM_M5_HUMMING_MAX_WORKSPACE_MIB=%r; using default 600 MiB",
+            raw,
+        )
+        mib = 600
+    return mib * 1024 * 1024
 
 
 def _humming_fp8_weight_schema(
@@ -666,7 +707,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         hidden_dim = meta1.shape_k - meta1.pad_shape_k
         return meta1.num_experts, num_tokens, intermediate_dim, hidden_dim, top_k
 
-    def get_buffer_metas(self, M: int, topk: int, activation: MoEActivation):
+    def _should_use_grouped_for_shape(
+        self, M: int, topk: int, activation: MoEActivation
+    ) -> bool:
+        del M, topk, activation
+        return False
+
+    def get_buffer_metas(
+        self,
+        M: int,
+        topk: int,
+        activation: MoEActivation,
+        *,
+        use_grouped: bool | None = None,
+    ):
         num_experts = self.num_experts
         gate_up_dim = self._gate_up_dim
         intermediate_dim = self._intermediate_dim
@@ -696,7 +750,13 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             down_output_shape = output_shape
         else:
             real_shape_m = M * topk
-            input_shape_m = M if self._indexed_input else real_shape_m
+            if use_grouped is None:
+                indexed_input = self._indexed_input and not (
+                    self._should_use_grouped_for_shape(M, topk, activation)
+                )
+            else:
+                indexed_input = not use_grouped
+            input_shape_m = M if indexed_input else real_shape_m
             output_shape = (M, K)
             down_output_shape = (real_shape_m, K)
 
@@ -769,6 +829,28 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         return self._workspace_shapes(M, topk, activation)
 
+    def _estimate_workspace_nbytes(
+        self,
+        M: int,
+        topk: int,
+        activation: MoEActivation,
+        *,
+        use_grouped: bool,
+    ) -> int:
+        buffer_metas, required_buffers = self.get_buffer_metas(
+            M, topk, activation, use_grouped=use_grouped
+        )
+        workspace1_nbytes = 0
+        workspace2_nbytes = 0
+        for index, name in enumerate(required_buffers[::-1]):
+            buffer_meta = buffer_metas[name]
+            nbytes = math.prod(buffer_meta["shape"]) * buffer_meta["dtype"].itemsize
+            if index % 2 == 0:
+                workspace1_nbytes = max(workspace1_nbytes, nbytes)
+            else:
+                workspace2_nbytes = max(workspace2_nbytes, nbytes)
+        return workspace1_nbytes + workspace2_nbytes
+
     def prepare_buffers(
         self,
         workspace1: torch.Tensor,
@@ -776,11 +858,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         M: int,
         topk: int,
         activation: MoEActivation,
+        *,
+        use_grouped: bool | None = None,
     ) -> dict[str, torch.Tensor]:
         """Views of the intermediate buffers in the workspaces. The final
         output (`output`, or `down_output` when batched) is supplied by the
         modular kernel, so no view is made for it."""
-        buffer_metas, required_buffers = self.get_buffer_metas(M, topk, activation)
+        buffer_metas, required_buffers = self.get_buffer_metas(
+            M, topk, activation, use_grouped=use_grouped
+        )
         buffers = {}
         for index, name in enumerate(required_buffers[::-1]):
             if index == 0:
@@ -840,6 +926,190 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
+    def init_humming_moe(self):
+        from vllm.utils.humming import get_heuristics_config
+
+        super().init_humming_moe()
+        self._adaptive_grouped_enabled = False
+        self._grouped_min_tokens = _humming_grouped_min_tokens()
+        self._max_workspace_bytes = _humming_max_workspace_bytes()
+        self._grouped_compute_config: dict[str, Any] | None = None
+        self._grouped_w13_tuning_config: Any = None
+        self._grouped_w2_tuning_config: Any = None
+        self._grouped_compute_config_str = ""
+        self._grouped_w13_tuning_config_str = ""
+        self._grouped_w2_tuning_config_str = ""
+
+        if not _is_humming_adaptive_enabled():
+            return
+        if not moe_permute_unpermute_supported():
+            logger.warning_once(
+                "VLLM_M5_HUMMING_ADAPTIVE=1 requested, but moe_permute_unpermute "
+                "is unsupported on this build; staying on Humming INDEXED."
+            )
+            return
+        try:
+            grouped_type = _hm.GemmType.GROUPED_CONTIGUOUS
+            self._grouped_compute_config = {
+                "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+                "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
+                "gemm_type": grouped_type.value,
+            }
+            self._grouped_w13_tuning_config = get_heuristics_config(
+                layer_config=self.humming_configs["w13"],
+                use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+                use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+                gemm_type=grouped_type,
+            )
+            self._grouped_w2_tuning_config = get_heuristics_config(
+                layer_config=self.humming_configs["w2"],
+                use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
+                use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+                gemm_type=grouped_type,
+            )
+            self._grouped_compute_config_str = json.dumps(self._grouped_compute_config)
+            self._grouped_w13_tuning_config_str = json.dumps(
+                self._grouped_w13_tuning_config
+            )
+            self._grouped_w2_tuning_config_str = json.dumps(
+                self._grouped_w2_tuning_config
+            )
+            self._adaptive_grouped_enabled = True
+            logger.info_once(
+                "Mistral5 P4: Humming adaptive MoE enabled (INDEXED for M < %d, "
+                "GROUPED_CONTIGUOUS for M >= %d on shared weights, workspace cap "
+                "<= %d MiB).",
+                self._grouped_min_tokens,
+                self._grouped_min_tokens,
+                self._max_workspace_bytes // (1024 * 1024),
+            )
+        except Exception as exc:
+            logger.warning_once(
+                "Failed to initialize Humming adaptive GROUPED_CONTIGUOUS "
+                "heuristics (%s); falling back to INDEXED.",
+                exc,
+            )
+            self._adaptive_grouped_enabled = False
+
+    def _should_use_grouped_for_shape(
+        self, M: int, topk: int, activation: MoEActivation
+    ) -> bool:
+        if not self._adaptive_grouped_enabled or M < self._grouped_min_tokens:
+            return False
+        return (
+            self._estimate_workspace_nbytes(M, topk, activation, use_grouped=True)
+            <= self._max_workspace_bytes
+        )
+
+    def _apply_grouped(
+        self,
+        *,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        scratch: MoEPermuteScratch,
+    ) -> None:
+        """Execute GROUPED_CONTIGUOUS Humming MoE on the shared w1/w2 weights."""
+        valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
+        buffers = self.prepare_buffers(
+            workspace13,
+            workspace2,
+            topk_ids.size(0),
+            topk_ids.size(1),
+            activation,
+            use_grouped=True,
+        )
+
+        if a1q_scale is None:
+            scatter_metadata = moe_prepare_scatter(topk_ids, expert_map, scratch)
+            expert_offsets, scatter_idx = scatter_metadata
+            inv_perm = scatter_idx.flatten()
+            num_valid_tokens = expert_offsets[-1:]
+        else:
+            permuted_hidden_states = buffers["quanted_gate_up_input"]
+            assert permuted_hidden_states.dtype == hidden_states.dtype
+            hidden_states, a1q_scale, expert_offsets, inv_perm, _ = moe_permute(
+                hidden_states=hidden_states,
+                a1q_scale=a1q_scale,
+                topk_ids=topk_ids,
+                n_expert=global_num_experts,
+                n_local_expert=self.num_experts,
+                expert_map=expert_map,
+                permuted_hidden_states=permuted_hidden_states,
+                scratch=scratch,
+            )
+            scatter_idx = None
+            num_valid_tokens = None
+
+        inputs, input_scale, input_scale_2 = self.process_input(
+            "w13",
+            inputs=hidden_states,
+            input_scale=a1q_scale,
+            quanted_input=buffers.get("quanted_gate_up_input", None),
+            scatter_idx=scatter_idx,
+            num_valid_tokens=num_valid_tokens,
+        )
+
+        self.humming_forward(
+            "w13",
+            inputs=inputs,
+            weight=w1,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=buffers["gate_up_output"],
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_offsets,
+            compute_config=self._grouped_compute_config_str,
+            tuning_config=self._grouped_w13_tuning_config_str,
+        )
+
+        inputs, input_scale, input_scale_2 = self.process_input(
+            "w2",
+            inputs=buffers["gate_up_output"],
+            quanted_input=buffers["quanted_down_input"],
+            activation=activation,
+            num_valid_tokens=expert_offsets[-1:],
+        )
+
+        self.humming_forward(
+            "w2",
+            inputs=inputs,
+            weight=w2,
+            input_scale=input_scale,
+            input_scale_2=input_scale_2,
+            outputs=buffers["down_output"],
+            valid_shape_m=valid_shape_m,
+            expert_layout=expert_offsets,
+            compute_config=self._grouped_compute_config_str,
+            tuning_config=self._grouped_w2_tuning_config_str,
+        )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            self._run_post_gemm2_hook(
+                permuted_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map, inv_perm
+                ),
+                output,
+            )
+            return
+
+        moe_unpermute(
+            out=output,
+            permuted_hidden_states=buffers["down_output"].view(*topk_ids.shape, -1),
+            topk_weights=topk_weights,
+            inv_permuted_idx=inv_perm,
+            expert_first_token_offset=expert_offsets,
+        )
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -991,12 +1261,41 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
 
         hidden_states = hidden_states.view(-1, hidden_states.size(-1))
         num_tokens, top_k = topk_ids.shape
+        if (
+            lora_context is None
+            and self._should_use_grouped_for_shape(num_tokens, top_k, activation)
+            and not (
+                expert_tokens_meta is not None
+                and expert_tokens_meta.psum_recv_per_rank is not None
+            )
+            and (hidden_states.size(-1) * hidden_states.element_size()) % 16 == 0
+        ):
+            scratch = self._get_permute_scratch()
+            if scratch is not None:
+                self._apply_grouped(
+                    output=output,
+                    hidden_states=hidden_states,
+                    w1=w1,
+                    w2=w2,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation,
+                    global_num_experts=global_num_experts,
+                    expert_map=expert_map,
+                    a1q_scale=a1q_scale,
+                    workspace13=workspace13,
+                    workspace2=workspace2,
+                    scratch=scratch,
+                )
+                return
+
         buffers = self.prepare_buffers(
             workspace13,
             workspace2,
             num_tokens,
             top_k,
             activation,
+            use_grouped=False,
         )
 
         moe_kwargs1, moe_kwargs2, scatter_idx = self.prepare_humming_moe_kwargs(

@@ -26,10 +26,9 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 """
 
 import functools
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any, ClassVar, cast
 
-import numpy as np
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -42,11 +41,27 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.forward_context import get_forward_context
+from vllm.models.mistral.mistral5.nvidia import mtp_qlast
 from vllm.models.mistral.mistral5.nvidia.indexer import Mistral5Indexer
 from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     write_fp8_rows,
+)
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_hisparse import (
+    HiSparseMQAAttention,
+    SparseMQAHiSparseMetadata,
+    SparseMQAHiSparseMetadataBuilder,
+    run_hisparse_sparse_mqa,
+    run_hisparse_sparse_mqa_rows,
+)
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_metadata import (
+    SparseMQAMetadata,
+    SparseMQAMetadataBuilder,
+    SparseMQAPrefill,
+    SparseMQAPrefillChunk,
+    _prefill_workspace_rows,
 )
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
@@ -54,17 +69,15 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fwd,
 )
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import _encode_layer_name
 from vllm.v1.attention.backend import (
     AttentionBackend,
-    AttentionCGSupport,
     AttentionImpl,
     AttentionLayer,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
     AttentionType,
-    CommonAttentionMetadata,
     MultipleOf,
 )
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
     flat_kv_row_view,
@@ -75,10 +88,6 @@ from vllm.v1.attention.backends.registry import (
     AttentionBackendEnum,
     register_backend,
 )
-from vllm.v1.attention.backends.utils import (
-    split_decodes_and_prefills,
-    split_prefill_chunks,
-)
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -88,48 +97,6 @@ logger = init_logger(__name__)
 
 _HEAD_SIZE = 256
 _MAX_NUM_HEADS = 128
-
-
-# Prefill crossover threshold (context rows per query) above which running the
-# FP8 sparse MQA kernel directly beats dequantizing the selected context into
-# the BF16 workspace first.
-_ROWS_PER_PREFILL_QUERY = 256
-# On Hopper (SM90) the FP8-vs-BF16 Triton prefill delta follows the head-tile
-# schedule: ~160 rows/query for <=32 heads (1 tile, 4 warps) and ~560
-# rows/query per 64-head tile (8 warps: ~560 for 33..64 heads, ~1120 for
-# 65..128 heads).
-_HOPPER_SMALL_HEAD_ROWS_PER_QUERY = 160
-_HOPPER_ROWS_PER_64HEAD_TILE = 560
-
-
-def _rows_per_prefill_query(num_heads: int) -> int:
-    if current_platform.is_cuda() and current_platform.is_device_capability_family(100):
-        return _ROWS_PER_PREFILL_QUERY
-    if num_heads <= 32:
-        return _HOPPER_SMALL_HEAD_ROWS_PER_QUERY
-    return _HOPPER_ROWS_PER_64HEAD_TILE * ((num_heads + 63) // 64)
-
-
-def num_fp8_prefills(
-    query_lens: np.ndarray,
-    seq_lens: np.ndarray,
-    rows_per_prefill_query: int = _ROWS_PER_PREFILL_QUERY,
-) -> int:
-    """How many of the prefill requests, sorted by query length as vLLM orders
-    the batch, should run on the FP8 kernel rather than on the workspace: the
-    split that saves the most estimated time, as the two routes must cover
-    contiguous tokens."""
-    saved = query_lens.astype(np.int64) * rows_per_prefill_query - seq_lens
-    # Time saved by putting requests i and later on the workspace.
-    suffix = np.concatenate((np.cumsum(saved[::-1])[::-1], [0]))
-    return int(np.argmax(suffix))
-
-
-def _prefill_workspace_rows(vllm_config: VllmConfig) -> int:
-    """Rows of the bf16 prefill workspace, sized as sparse MLA's."""
-    factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
-    assert factor is not None
-    return vllm_config.model_config.max_model_len * factor
 
 
 _SPARSE_MQA_KERNEL_NAMES = (
@@ -231,192 +198,14 @@ class MistralSparseMQABackend(AttentionBackend):
         return True
 
 
-@dataclass
-class SparseMQAPrefillChunk:
-    """Prefill requests whose contexts fit the bf16 workspace together."""
+class MistralSparseMQAHiSparseBackend(MistralSparseMQABackend):
+    @staticmethod
+    def get_builder_cls() -> type[SparseMQAHiSparseMetadataBuilder]:
+        return SparseMQAHiSparseMetadataBuilder
 
-    tokens: slice
-    requests: slice  # of the batch's requests
-    block_table: torch.Tensor  # [requests, max blocks]
-    seq_lens: torch.Tensor  # [requests]
-    workspace_starts: torch.Tensor  # [requests], from 0 in each chunk
-    num_rows: int  # context rows of all its requests
-    # Cache row of each workspace row, set by the group's first layer.
-    rows: torch.Tensor | None = field(default=None, compare=False)
-
-
-@dataclass
-class SparseMQAPrefill:
-    request_ids: torch.Tensor  # [tokens] int32: prefill request, -1 for decodes
-    workspace_starts: torch.Tensor  # [prefill requests], from 0 in each chunk
-    chunks: list[SparseMQAPrefillChunk]
-
-
-@dataclass
-class SparseMQAMetadata(AttentionMetadata):
-    num_actual_tokens: int
-    block_table: torch.Tensor
-    slot_mapping: torch.Tensor
-    token_to_req: torch.Tensor
-    # FP8 cache only: tokens on the FP8 kernel come first (decodes and short
-    # prefills of long contexts), then those on the workspace.
-    num_fp8_tokens: int = 0
-    prefill: SparseMQAPrefill | None = None
-
-
-class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
-    supports_update_block_table = True
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ) -> None:
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-        self.token_to_req_buffer = torch.empty(
-            vllm_config.scheduler_config.max_num_batched_tokens,
-            dtype=torch.int32,
-            device=device,
-        )
-        self.is_fp8 = kv_cache_spec.dtype == torch.uint8
-        if self.is_fp8:
-            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
-            self.workspace_rows = _prefill_workspace_rows(vllm_config)
-            local_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
-            self.rows_per_prefill_query = _rows_per_prefill_query(local_heads)
-
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> SparseMQAMetadata:
-        # Under DCP the attention is only exact if the indexer merged its
-        # per-rank top-k into a global one, which it does when decode rows carry
-        # DCP-local seq lens (indexer builder: global_seq_lens = seq_lens).
-        # Without them each rank would attend its own local top-k.
-        assert (
-            self.dcp_size == 1 or common_attn_metadata.dcp_local_seq_lens is not None
-        ), f"DCP={self.dcp_size} requires dcp_local_seq_lens"
-        metadata = SparseMQAMetadata(
-            num_actual_tokens=common_attn_metadata.num_actual_tokens,
-            block_table=common_attn_metadata.block_table_tensor,
-            slot_mapping=common_attn_metadata.slot_mapping,
-            token_to_req=common_attn_metadata.token_to_req_indices(
-                self.token_to_req_buffer
-            ),
-        )
-        # The workspace route reads whole contexts, which DCP shards.
-        if not self.is_fp8 or self.dcp_size > 1:
-            return metadata
-        assert self.reorder_batch_threshold is not None
-        # Decodes always take the FP8 kernel, so CUDA graphs of uniform decode
-        # batches never capture the workspace route.
-        num_decodes, num_prefills, _, _ = split_decodes_and_prefills(
-            common_attn_metadata, decode_threshold=self.reorder_batch_threshold
-        )
-        query_start_loc = common_attn_metadata.query_start_loc_cpu.numpy()
-        if num_prefills:
-            # Precise for prefill requests, without a device sync.
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            prefills = slice(num_decodes, num_decodes + num_prefills)
-            num_short = num_fp8_prefills(
-                np.diff(query_start_loc[num_decodes : prefills.stop + 1]),
-                seq_lens_cpu[prefills].numpy(),
-                self.rows_per_prefill_query,
-            )
-            num_decodes += num_short
-            num_prefills -= num_short
-        # Requests [0, num_decodes) now run on the FP8 kernel.
-        num_fp8_tokens = int(query_start_loc[num_decodes])
-        return replace(
-            metadata,
-            num_fp8_tokens=num_fp8_tokens,
-            prefill=self._build_prefill(
-                common_attn_metadata, num_decodes, num_prefills, num_fp8_tokens
-            )
-            if num_prefills
-            else None,
-        )
-
-    def _build_prefill(
-        self,
-        common_attn_metadata: CommonAttentionMetadata,
-        first_prefill: int,
-        num_prefills: int,
-        num_fp8_tokens: int,
-    ) -> SparseMQAPrefill:
-        """Group the prefill requests into chunks whose contexts fit the
-        workspace, each request's context at its offset in its chunk."""
-        query_start_loc = common_attn_metadata.query_start_loc_cpu.numpy()
-        # Precise for prefill requests, without a device sync.
-        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-        assert seq_lens_cpu is not None
-        requests = slice(first_prefill, first_prefill + num_prefills)
-        prefill_seq_lens = seq_lens_cpu[requests]
-        query_lens = np.diff(query_start_loc[first_prefill : requests.stop + 1])
-
-        num_tokens = common_attn_metadata.num_actual_tokens
-        request_ids_cpu = torch.full((num_tokens,), -1, dtype=torch.int32)
-        request_ids_cpu[num_fp8_tokens : num_fp8_tokens + query_lens.sum()] = (
-            torch.from_numpy(
-                np.repeat(np.arange(num_prefills, dtype=np.int32), query_lens)
-            )
-        )
-        starts_cpu = torch.zeros(num_prefills, dtype=torch.int32)
-        starts_cpu[1:] = torch.cumsum(prefill_seq_lens[:-1], dim=0)
-        workspace_starts = torch.empty(
-            num_prefills, dtype=torch.int32, device=self.device
-        )
-        chunks = []
-        for start, end in split_prefill_chunks(prefill_seq_lens, self.workspace_rows):
-            starts_cpu[start:end] -= starts_cpu[start].item()
-            chunk_requests = slice(first_prefill + start, first_prefill + end)
-            chunks.append(
-                SparseMQAPrefillChunk(
-                    tokens=slice(
-                        int(query_start_loc[chunk_requests.start]),
-                        int(query_start_loc[chunk_requests.stop]),
-                    ),
-                    requests=chunk_requests,
-                    block_table=common_attn_metadata.block_table_tensor[chunk_requests],
-                    seq_lens=common_attn_metadata.seq_lens[chunk_requests],
-                    workspace_starts=workspace_starts[start:end],
-                    num_rows=int(prefill_seq_lens[start:end].sum()),
-                )
-            )
-        workspace_starts.copy_(starts_cpu.pin_memory(), non_blocking=True)
-        return SparseMQAPrefill(
-            request_ids=request_ids_cpu.pin_memory().to(self.device, non_blocking=True),
-            workspace_starts=workspace_starts,
-            chunks=chunks,
-        )
-
-    def update_block_table(
-        self,
-        metadata: SparseMQAMetadata,
-        blk_table: torch.Tensor,
-        slot_mapping: torch.Tensor,
-    ) -> SparseMQAMetadata:
-        prefill = metadata.prefill
-        if prefill is not None:
-            prefill = replace(
-                prefill,
-                chunks=[
-                    replace(chunk, block_table=blk_table[chunk.requests], rows=None)
-                    for chunk in prefill.chunks
-                ],
-            )
-        return replace(
-            metadata, block_table=blk_table, slot_mapping=slot_mapping, prefill=prefill
-        )
+    @classmethod
+    def supports_hisparse(cls) -> bool:
+        return True
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
@@ -531,6 +320,15 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv_cache: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
+        if isinstance(layer, HiSparseMQAAttention):
+            cache = layer.hisparse_cache
+            if cache.forward.dummy_batch:
+                return
+            device_cache, slot_mapping, num_rows = cache.write_target(
+                key.shape[0], slot_mapping.numel()
+            )
+            kv_cache = device_cache.unsqueeze(1)
+            key, value = key[:num_rows], value[:num_rows]
         if self.is_fp8:
             write_fp8_rows(
                 key,
@@ -570,10 +368,28 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output.fill_(0)
         num_tokens = attn_metadata.num_actual_tokens
         query, output = query[:num_tokens], output[:num_tokens]
+        token_rows = mtp_qlast.active_rows(layer)
+        if token_rows is not None:
+            # Q-last draft prefill: the KV update above this call covered
+            # every token; attend only the planned rows.
+            self._forward_rows(
+                layer, query, kv_cache, attn_metadata, output, token_rows
+            )
+            return output
         topk_indices = cast("Any", layer).topk_indices_buffer[:num_tokens]
-        page_size = kv_cache.shape[2]
-        rows, block_stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)
+        if isinstance(layer, HiSparseMQAAttention):
+            run_hisparse_sparse_mqa(
+                self,
+                layer,
+                query,
+                topk_indices,
+                cast(SparseMQAHiSparseMetadata, attn_metadata),
+                output,
+            )
+            return output
         if self.dcp_world_size > 1:
+            page_size = kv_cache.shape[2]
+            rows, block_stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)
             output.copy_(
                 self._forward_dcp(
                     query,
@@ -586,11 +402,85 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 )
             )
             return output
-        # Prefill tokens select rows of their chunk's workspace.
-        prefill = attn_metadata.prefill
-        global_indices, valid_counts = triton_convert_req_index_to_global_index(
-            attn_metadata.token_to_req[:num_tokens],
+        self.attend_paged(
+            query,
+            topk_indices,
+            kv_cache[:, 0],
             attn_metadata.block_table,
+            attn_metadata.token_to_req[:num_tokens],
+            output,
+            prefill=attn_metadata.prefill,
+            num_fp8_tokens=attn_metadata.num_fp8_tokens,
+        )
+        return output
+
+    def _forward_rows(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: SparseMQAMetadata,
+        output: torch.Tensor,
+        token_rows: torch.Tensor,
+    ) -> None:
+        """Attend the batch tokens `token_rows` (int64) and leave the other
+        rows of `output` unwritten.
+
+        The indexer wrote the top-k of those tokens compactly, row i of
+        `topk_indices_buffer` for `token_rows[i]`. Each query's attention
+        reads only its own top-k rows of the cache, so its output is what the
+        whole-batch call computes for it; the rows run the kernel directly, as
+        decodes do, rather than through an FP8 cache's bf16 prefill workspace.
+        """
+        if self.dcp_world_size > 1:
+            raise NotImplementedError("SPARSE_MQA row-restricted attention under DCP")
+        num_rows = token_rows.shape[0]
+        topk_indices = cast("Any", layer).topk_indices_buffer[:num_rows]
+        query_rows = query.index_select(0, token_rows)
+        output_rows = output.new_empty((num_rows, *output.shape[1:]))
+        if isinstance(layer, HiSparseMQAAttention):
+            run_hisparse_sparse_mqa_rows(
+                self,
+                layer,
+                query_rows,
+                topk_indices,
+                token_rows,
+                cast(SparseMQAHiSparseMetadata, attn_metadata),
+                output_rows,
+            )
+        else:
+            self.attend_paged(
+                query_rows,
+                topk_indices,
+                kv_cache[:, 0],
+                attn_metadata.block_table,
+                attn_metadata.token_to_req.index_select(0, token_rows),
+                output_rows,
+                prefill=None,
+                num_fp8_tokens=num_rows,
+            )
+        output.index_copy_(0, token_rows, output_rows)
+
+    def attend_paged(
+        self,
+        query: torch.Tensor,
+        topk_indices: torch.Tensor,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        token_to_req: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        prefill: SparseMQAPrefill | None = None,
+        num_fp8_tokens: int = 0,
+    ) -> None:
+        """Attend each token's top-k rows of the paged `[blocks, page, K | V]`
+        cache that `block_table[token_to_req]` maps its request's context to."""
+        page_size = kv_cache.shape[1]
+        rows, block_stride_rows = flat_kv_row_view(kv_cache, page_size)
+        # Prefill tokens select rows of their chunk's workspace.
+        global_indices, valid_counts = triton_convert_req_index_to_global_index(
+            token_to_req,
+            block_table,
             topk_indices,
             BLOCK_SIZE=page_size,
             BLOCK_STRIDE_ROWS=block_stride_rows,
@@ -610,8 +500,8 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             # The kernel pads small head counts itself and splits the top-k of
             # small batches across CTAs.
             self.kernel(query, kv, indices, self.scale, None, valid_counts, output)
-            return output
-        fp8 = slice(attn_metadata.num_fp8_tokens)
+            return
+        fp8 = slice(num_fp8_tokens)
         if fp8.stop:
             self.kernel(
                 query[fp8],
@@ -636,7 +526,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 valid_counts[chunk.tokens],
                 output[chunk.tokens],
             )
-        return output
 
     def _forward_dcp(
         self,
@@ -722,6 +611,7 @@ class MistralSparseMQAAttention(nn.Module):
         topk_indices_buffer: torch.Tensor,
         prefix: str,
         reduce_results: bool = True,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
@@ -772,7 +662,8 @@ class MistralSparseMQAAttention(nn.Module):
             else None
         )
 
-        self.attn = Attention(
+        hisparse = index_group_builder is not None
+        self.attn = (HiSparseMQAAttention if hisparse else Attention)(
             self.num_heads,
             self.head_dim,
             self.scaling,
@@ -782,11 +673,18 @@ class MistralSparseMQAAttention(nn.Module):
             head_size_v=self.v_head_dim,
             prefix=f"{prefix}.attn",
             attn_type=AttentionType.DECODER,
-            attn_backend=MistralSparseMQABackend,
+            attn_backend=(
+                MistralSparseMQAHiSparseBackend if hisparse else MistralSparseMQABackend
+            ),
         )
         self.attn.register_buffer(
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
+        self.hisparse_attn: HiSparseMQAAttention | None = None
+        if isinstance(self.attn, HiSparseMQAAttention):
+            assert index_group_builder is not None
+            self.attn.join_index_group(index_group_builder, has_indexer, vllm_config)
+            self.hisparse_attn = self.attn
 
     def forward(
         self,
@@ -795,6 +693,8 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        if self.hisparse_attn is not None:
+            self.hisparse_attn.prepare_for_batch()
         if self.indexer is not None:
             indexer_input = (
                 normed_hidden_states
@@ -803,6 +703,101 @@ class MistralSparseMQAAttention(nn.Module):
             )
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
+        if self.hisparse_attn is not None:
+            self.hisparse_attn.set_logical_topk_ready()
         attn_output = self.attn(query, key, value)
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output
+
+    def supports_row_restricted_forward(self) -> bool:
+        """Whether `forward_rows` can run: it drives the fused FP8 indexer
+        (which writes its K cache apart from the top-k op) and has no DCP
+        route."""
+        return (
+            self.indexer is not None
+            and self.indexer.use_fused_fp8
+            and self.attn.impl.dcp_world_size == 1
+        )
+
+    def forward_rows(
+        self,
+        hidden_states: torch.Tensor,
+        plan: "mtp_qlast.QLastPlan",
+    ) -> torch.Tensor:
+        """`forward` for the tokens `plan.token_rows` only: `[rows, hidden]`.
+
+        Q, K and V of every token are projected as in `forward`, and K, V
+        and the indexer's K are cached for all of them. The indexer's logits
+        and top-k, the attention and `o_proj` run for the planned rows. All TP
+        ranks plan the same rows, so `o_proj`'s all-reduce has one shape on
+        every rank.
+        """
+        token_rows = plan.token_rows
+        qkv, _ = self.qkv_proj(hidden_states)
+        query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        if self.hisparse_attn is not None:
+            self.hisparse_attn.prepare_for_batch()
+        assert self.indexer is not None
+        _indexer_forward_rows(self.indexer, hidden_states, plan)
+        if self.hisparse_attn is not None:
+            self.hisparse_attn.set_logical_topk_ready()
+        with mtp_qlast.attend_rows(self.attn, token_rows):
+            attn_output = self.attn(query, key, value)
+        output, _ = call_row_parallel(
+            self.o_proj, attn_output.index_select(0, token_rows)
+        )
+        return output
+
+
+def _indexer_forward_rows(
+    indexer: Mistral5Indexer,
+    hidden_states: torch.Tensor,
+    plan: "mtp_qlast.QLastPlan",
+) -> None:
+    """`Mistral5Indexer.forward` (fused FP8 path) with the K cache written for
+    every token and the top-k computed for `plan.token_rows` only.
+
+    The top-k of compact row i lands in row i of the top-k buffer. The op
+    reads its rows from the step's indexer metadata, so it is shown the
+    plan's derived metadata; the K write keeps the step's own.
+
+    The op picks its scoring kernels per chunk from the chunk's row count
+    (fused MQA top-k or dense logits), as it does for the whole batch.
+    """
+    assert indexer.use_fused_fp8
+    token_rows = plan.token_rows
+    kw, _ = indexer.wk_weights_proj(hidden_states)
+    k, weights = kw.split([indexer.head_dim, indexer.n_heads], dim=-1)
+
+    # Q is projected for every token and then selected, like K: the planned
+    # rows' Q is then bit for bit the whole batch's, so the top-k is scored
+    # from identical inputs. The projection is linear in the tokens; the
+    # logits and the top-k below are what a prefill pays for.
+    q, _ = indexer.wq_b(indexer.q_input_norm(hidden_states))
+    q = q.index_select(0, token_rows).view(-1, indexer.n_heads, indexer.head_dim)
+    row_hidden_states = hidden_states.index_select(0, token_rows)
+    # Also clears the top-k rows [0, rows) to -1.
+    q_fp8, row_weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
+        q,
+        weights.index_select(0, token_rows),
+        indexer.n_heads_padded,
+        indexer.weights_scale,
+        indexer.q_amax_floor,
+        indexer.topk_indices_buffer,
+    )
+    assert indexer.k_norm.weight is not None and indexer.k_norm.bias is not None
+    torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
+        k,
+        indexer.k_norm.weight,
+        indexer.k_norm.bias,
+        float(indexer.k_norm.eps),
+        indexer.k_cache.kv_cache,
+        _encode_layer_name(indexer.k_cache.prefix),
+        indexer.k_amax_floor,
+    )
+    attn_metadata = get_forward_context().attn_metadata
+    assert isinstance(attn_metadata, dict)
+    with mtp_qlast.swapped_metadata(
+        attn_metadata, plan.indexer_layer_name, plan.indexer_metadata
+    ):
+        indexer.indexer_op(row_hidden_states, q_fp8, None, row_weights)

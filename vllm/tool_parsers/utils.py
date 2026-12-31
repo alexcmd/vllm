@@ -251,7 +251,8 @@ class ResponsesToolCallName:
 
 
 def flat_namespace_tool_name(namespace: str, name: str) -> str:
-    return f"{namespace}{_NAMESPACE_TOOL_SEPARATOR}{name}"
+    from m5_native import wire_name
+    return wire_name(namespace, name)
 
 
 def get_function_tools(

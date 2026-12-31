@@ -44,6 +44,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.hisparse import resident as hisparse_resident
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -89,6 +90,12 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # HiSparse (lab patch p3_mtp_hisparse): the graph reads every decode row's
+    # top-k from device pages, with no residency resolution. Such a graph is
+    # only correct for a step whose requests all read device pages, so it is a
+    # separate key: dispatch never returns it, and `run_fullgraph` takes it in
+    # place of its resolving twin only for a step reported resident.
+    hisparse_resident: bool = False
 
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
@@ -245,6 +252,14 @@ class CudaGraphManager:
             and self.cudagraph_mode.has_piecewise_cudagraphs()
         )
         self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = None
+
+        # Capture a resident twin of each FULL decode graph under HiSparse.
+        self.hisparse_resident_twins = (
+            hisparse_resident.RESIDENT_FASTPATH
+            and vllm_config.attention_config.hisparse_config is not None
+        )
+        self._hisparse_handles: list[Any] | None = None
+        self._resident_replay_logged = False
 
         self._init_candidates()
 
@@ -470,6 +485,89 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def _resident_twin(
+        self, desc: BatchExecutionDescriptor
+    ) -> BatchExecutionDescriptor | None:
+        """The resident key of a FULL decode graph, or None if it has none."""
+        if not self.hisparse_resident_twins:
+            return None
+        if not hisparse_resident.resident_twin_eligible(
+            is_full_graph=desc.cg_mode == CUDAGraphMode.FULL,
+            hisparse_resident=desc.hisparse_resident,
+            num_ubatches=desc.num_ubatches,
+            uniform_token_count=desc.uniform_token_count,
+            max_query_len=desc.max_query_len,
+            num_reqs=desc.num_reqs,
+        ):
+            return None
+        return replace(desc, hisparse_resident=True)
+
+    def _with_resident_twins(
+        self, descs: Sequence[BatchExecutionDescriptor]
+    ) -> list[BatchExecutionDescriptor]:
+        """`descs` with each decode graph followed by its resident twin."""
+        expanded: list[BatchExecutionDescriptor] = []
+        seen = set(descs)
+        for desc in descs:
+            expanded.append(desc)
+            twin = self._resident_twin(desc)
+            if twin is not None and twin not in seen:
+                seen.add(twin)
+                expanded.append(twin)
+        return expanded
+
+    def num_full_graphs_to_capture(self) -> int:
+        """FULL graphs a complete capture records, resident twins included."""
+        return len(
+            self._with_resident_twins(self._capture_descs.get(CUDAGraphMode.FULL, []))
+        )
+
+    def _get_hisparse_handles(self) -> list[Any]:
+        if self._hisparse_handles is None:
+            self._hisparse_handles = hisparse_resident.hisparse_handles(
+                self.compilation_config.static_forward_context
+            )
+        return self._hisparse_handles
+
+    def resolve_replay_desc(
+        self, desc: BatchExecutionDescriptor
+    ) -> BatchExecutionDescriptor:
+        """The graph to replay for a dispatched FULL descriptor.
+
+        The scheduler reports per step whether every scheduled request reads
+        only device pages, and the HiSparse connector stores that on the cache
+        handles before the forward. A resident step replays the descriptor's
+        resident twin if one was captured; any other step, and any descriptor
+        without a twin, replays the residency-resolving graph, which is correct
+        for every batch. The twin has the dispatched shape, so the inputs
+        prepared for `desc` serve both.
+        """
+        if not self.hisparse_resident_twins or desc.hisparse_resident:
+            return desc
+        handles = self._get_hisparse_handles()
+        if not handles:
+            return desc
+        twin = self._resident_twin(desc)
+        if hisparse_resident.choose_replay(
+            eligible=twin is not None,
+            twin_captured=twin is not None and twin in self.graphs,
+            all_on_device=hisparse_resident.step_all_on_device(handles),
+        ):
+            assert twin is not None
+            hisparse_resident.mark_resolve_skipped()
+            hisparse_resident.count_replay(True)
+            if not self._resident_replay_logged:
+                self._resident_replay_logged = True
+                logger.info(
+                    "M5 P3: %s replays resident HiSparse decode graphs.",
+                    type(self).__name__,
+                )
+            return twin
+        # The groups resolve again: see RESET_HOT_ON_TRANSITION.
+        hisparse_resident.reset_all_stale_hot_state(handles)
+        hisparse_resident.count_replay(False)
+        return desc
+
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         """Run the prepared forward eagerly before capturing this descriptor."""
         forward_fn(CUDAGraphMode.NONE)
@@ -520,59 +618,82 @@ class CudaGraphManager:
                     # graphs; the total cost is extrapolated from their
                     # per-graph memory deltas.
                     descs = descs[: self._max_full_descs_to_capture]
+                # Each decode graph is followed by its resident twin; a twin
+                # is its own warm-up regime (its key differs in a non-size
+                # field), so its kernels are compiled before it is captured.
+                descs = self._with_resident_twins(descs)
                 to_warm = descs_to_warm(
                     descs, self.compilation_config, self.max_num_reqs
                 )
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    if desc in to_warm:
-                        self._warmup_for_capture(forward_fn)
-                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
-                            # The eager forward consumed the prepared state.
-                            forward_fn = create_forward_fn(desc)
-
-                    # Capture
-                    logger.debug(
-                        "CG Capture: mode=%s, batch_desc=%s",
-                        desc.cg_mode.name,
-                        desc,
-                    )
-                    if desc.cg_mode == CUDAGraphMode.PIECEWISE:
-                        forward_fn(CUDAGraphMode.PIECEWISE)
-                    else:
-                        assert desc not in self.graphs, (
-                            f"Graph already captured for {desc}"
-                        )
-                        graph = torch.cuda.CUDAGraph()
-                        # Sync offloader's copy stream before capture.
-                        # Ensure any pre-capture prefetches from offloader are complete.
-                        get_offloader().sync_prev_onload()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.FULL)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
-                        if self._capture_mem_samples is not None:
-                            torch.accelerator.synchronize()
-                            free_after = torch.accelerator.get_memory_info()[0]
-                            self._capture_mem_samples.append(free_before - free_after)
-                        self.graphs[desc] = graph
-                        compilation_counter.num_cudagraph_captured += 1
+                    # The warm-up and the capture of a descriptor take the
+                    # decode path it is keyed by, whatever the HiSparse handles
+                    # last saw: the device pages for a resident twin, the
+                    # residency resolution for every other descriptor.
+                    with hisparse_resident.resident_capture(desc.hisparse_resident):
+                        self._capture_desc(desc, create_forward_fn, desc in to_warm)
 
         self._graphs_captured = True
+        hisparse_resident.note_capture_finished()
+        num_twins = sum(desc.hisparse_resident for desc in self.graphs)
+        if num_twins:
+            logger.info(
+                "M5 P3: %s holds %d resident HiSparse decode graphs among %d.",
+                type(self).__name__,
+                num_twins,
+                len(self.graphs),
+            )
+
+    def _capture_desc(
+        self,
+        desc: BatchExecutionDescriptor,
+        create_forward_fn: CreateForwardFn,
+        warm: bool,
+    ) -> None:
+        """Warm up (if asked) and capture one descriptor."""
+        # Prepare inputs and get forward function
+        forward_fn = create_forward_fn(desc)
+        if warm:
+            self._warmup_for_capture(forward_fn)
+            if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
+                # The eager forward consumed the prepared state.
+                forward_fn = create_forward_fn(desc)
+
+        # Capture
+        logger.debug(
+            "CG Capture: mode=%s, batch_desc=%s",
+            desc.cg_mode.name,
+            desc,
+        )
+        if desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            forward_fn(CUDAGraphMode.PIECEWISE)
+            return
+        assert desc not in self.graphs, f"Graph already captured for {desc}"
+        graph = torch.cuda.CUDAGraph()
+        # Sync offloader's copy stream before capture.
+        # Ensure any pre-capture prefetches from offloader are complete.
+        get_offloader().sync_prev_onload()
+        if self._capture_mem_samples is not None:
+            torch.accelerator.synchronize()
+            free_before = torch.accelerator.get_memory_info()[0]
+        with (
+            capture_pool(self.pool, self.vllm_config) as pool,
+            torch.cuda.graph(graph, pool, stream=self._capture_stream(desc)),
+        ):
+            forward_fn(CUDAGraphMode.FULL)
+            # Join offloader's copy stream after forward to avoid
+            # unjoined stream error. The last layer's start_prefetch
+            # forks copy_stream, but wait_prefetch only happens in
+            # the next forward pass.
+            get_offloader().join_after_forward()
+        if self._capture_mem_samples is not None:
+            torch.accelerator.synchronize()
+            free_after = torch.accelerator.get_memory_info()[0]
+            self._capture_mem_samples.append(free_before - free_after)
+        self.graphs[desc] = graph
+        compilation_counter.num_cudagraph_captured += 1
 
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
@@ -628,6 +749,10 @@ class CudaGraphManager:
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor):
         """Replay a captured FULL cudagraph."""
+        self._replay_fullgraph(self.resolve_replay_desc(desc))
+
+    def _replay_fullgraph(self, desc: BatchExecutionDescriptor) -> None:
+        """Replay exactly `desc`'s graph (already resolved for residency)."""
         assert desc.cg_mode == CUDAGraphMode.FULL, (
             f"Expected FULL mode, got {desc.cg_mode}"
         )
@@ -922,7 +1047,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        super().run_fullgraph(desc)
+        # A resident twin keeps its own outputs, so everything below reads the
+        # descriptor that was replayed. Both have the same shape.
+        desc = self.resolve_replay_desc(desc)
+        self._replay_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
             rows = self.intermediate_tensor_rows[desc]
@@ -1153,7 +1281,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # extrapolated total. FULL and PIECEWISE share one pool here just as
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
-            num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
+            num_full_graphs = manager.num_full_graphs_to_capture()
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:
@@ -1184,7 +1312,11 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
     if not mem_samples:
         return 0
     first_capture = mem_samples[0]
-    per_graph = max(mem_samples[1], _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
+    # With resident twins the samples alternate between a graph and its twin;
+    # take the costliest of the later ones.
+    per_graph = (
+        max(max(mem_samples[1:]), _MIN_PER_GRAPH_BYTES) if len(mem_samples) > 1 else 0
+    )
     return first_capture + (total_graphs - 1) * per_graph
 
 

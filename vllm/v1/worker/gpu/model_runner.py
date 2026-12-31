@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -41,6 +42,7 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
@@ -170,6 +172,7 @@ from vllm.v1.worker.gpu.lora_utils import (
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.sample.batch_shard import (
@@ -222,6 +225,26 @@ from vllm.v1.worker.utils import (
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
 logger = init_logger(__name__)
+
+
+def _p8_env_int(name: str, default: int = 0) -> int:
+    """P8 (p8_adaptive_bss) switch. Unset, empty or malformed means `default`,
+    so an overlay installed without its env.sh keeps the stock behavior."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Ignoring %s=%r: not an integer.", name, raw)
+        return default
+
+
+# P8: the replicated path samples every logits row on every TP rank, so the
+# thresholds are capped to keep its transient far below what batch-sharded
+# sampling was sized for.
+_P8_MAX_MIN_REQS = 16
+_P8_MAX_MIN_LOGITS = 64
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
@@ -387,6 +410,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        # P8 (p8_adaptive_bss). Every TP rank inherits the same environment,
+        # so all ranks hold the same values. See _p8_use_batch_sharding.
+        self._p8_min_reqs = min(_p8_env_int("VLLM_M5_BSS_MIN_REQS"), _P8_MAX_MIN_REQS)
+        self._p8_min_logits = min(
+            _p8_env_int("VLLM_M5_BSS_MIN_LOGITS"), _P8_MAX_MIN_LOGITS
+        )
+        self._p8_verify = _p8_env_int("VLLM_M5_BSS_BYPASS_VERIFY") > 0
+        self._p8_draft_reuse = _p8_env_int("VLLM_M5_DRAFT_TOKENS_REUSE") > 0
+        # Resolved on the first sampling step, once the samplers exist.
+        self._p8_bypass_supported: bool | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -1831,7 +1864,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
-        if self.batch_sharder is not None:
+        # P8: a small step samples on every rank instead (the replicated
+        # path below). The choice is the same on every TP rank.
+        if self.batch_sharder is not None and self._p8_use_batch_sharding(input_batch):
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
@@ -1910,7 +1945,143 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         assert sampler_output is not None
+        if (
+            self._p8_verify
+            and shard_metadata is None
+            and self.batch_sharder is not None
+        ):
+            self._p8_verify_replicated(sampler_output)
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+
+    def _p8_resolve_bypass_supported(self) -> bool:
+        """Whether this deployment may skip the batch sharder on small steps.
+
+        The replicated path is only equivalent when every rank derives the
+        same tokens from state that all ranks hold. Anything outside the
+        audited set keeps batch-sharded sampling on every step.
+        """
+        sampler = self.sampler
+        rejection_sampler = self.rejection_sampler
+        draft_logits = getattr(self.speculator, "draft_logits", None)
+        model_state_cls = type(self.model_state)
+        blocker: str | None = None
+        if self._p8_min_reqs <= 0:
+            blocker = "VLLM_M5_BSS_MIN_REQS is unset or not positive"
+        elif self.pp_handler is not None:
+            blocker = "pipeline parallelism"
+        elif self.pcp_manager is not None:
+            blocker = "prefill context parallelism"
+        elif self.dp_size != 1:
+            blocker = "data parallelism"
+        elif self.adaptive_verification is not None:
+            blocker = "adaptive verification"
+        elif self.draft_early_exit is not None:
+            blocker = "draft early exit"
+        elif draft_logits is not None and draft_logits.row_mapping is not None:
+            # Each rank caches the draft logits of only the requests it owns.
+            blocker = "batch-sharded draft logits"
+        elif type(sampler) is not Sampler:
+            blocker = f"sampler {type(sampler).__name__}"
+        elif rejection_sampler is not None and (
+            type(rejection_sampler) is not RejectionSampler
+            or rejection_sampler.watermark_key is not None
+        ):
+            blocker = f"rejection sampler {type(rejection_sampler).__name__}"
+        elif len(sampler.logits_processors) != 3:
+            blocker = "custom logits processors"
+        elif sampler.return_sampling_mask:
+            blocker = "return_sampling_mask"
+        elif sampler.compute_nans:
+            # The two paths report NaN counts in different layouts.
+            blocker = "VLLM_COMPUTE_NANS_IN_LOGITS"
+        elif (
+            model_state_cls.compute_sample_logits
+            is not ModelState.compute_sample_logits
+            or model_state_cls.select_sample_hidden_states
+            is not ModelState.select_sample_hidden_states
+        ):
+            # The batch-sharded path does not call these hooks.
+            blocker = f"sampling hooks of {model_state_cls.__name__}"
+        if blocker is None:
+            logger.info(
+                "P8 adaptive batch-sharded sampling: steps below %d requests "
+                "or %d logits sample on every rank.",
+                self._p8_min_reqs,
+                self._p8_min_logits,
+            )
+        else:
+            logger.info(
+                "P8 adaptive batch-sharded sampling is off (%s): every step "
+                "is batch-sharded.",
+                blocker,
+            )
+        return blocker is None
+
+    def _p8_fused_sampler_possible(self, input_batch: InputBatch) -> bool:
+        """Whether the replicated path could pick a fused top-k/top-p sampler
+        for this step.
+
+        FlashInfer and the XPU kernel draw from this rank's default generator.
+        Batch-sharded steps advance it by a different amount on each rank, so
+        on a replicated step the ranks would sample different tokens.
+        A superset of `fused_sampler_eligible` in Sampler.sample.
+        """
+        sampler = self.sampler
+        assert sampler is not None
+        if not (sampler.use_flashinfer or sampler.use_xpu_sampler):
+            return False
+        if input_batch.num_draft_tokens != 0 and self.rejection_sampler is not None:
+            # Verification masks with the native kernels and draws its noise
+            # from the request seed and position.
+            return False
+        sampling_states = sampler.sampling_states
+        idx_mapping_np = input_batch.idx_mapping_np
+        return not (
+            sampling_states.any_greedy(idx_mapping_np)
+            or sampling_states.any_explicit_seed(idx_mapping_np)
+        )
+
+    def _p8_use_batch_sharding(self, input_batch: InputBatch) -> bool:
+        """Whether this step shards sampling across the TP ranks.
+
+        Sharding 4 logits rows over 4 ranks saves no sampler work but still
+        pays for the shard plan, the logits all-to-all and the output gathers.
+        Must return the same value on every TP rank, or their collectives
+        stop matching: it reads only the scheduled batch and per-request
+        sampling params, which every rank holds.
+        """
+        if self._p8_bypass_supported is None:
+            self._p8_bypass_supported = self._p8_resolve_bypass_supported()
+        if not self._p8_bypass_supported:
+            return True
+        if (
+            input_batch.num_reqs >= self._p8_min_reqs
+            and int(input_batch.cu_num_logits_np[-1]) >= self._p8_min_logits
+        ):
+            return True
+        return self._p8_fused_sampler_possible(input_batch)
+
+    def _p8_verify_replicated(self, sampler_output: SamplerOutput) -> None:
+        """Canary check (VLLM_M5_BSS_BYPASS_VERIFY=1): every TP rank must have
+        sampled the same tokens on a replicated step. Syncs the device."""
+        num_sampled = sampler_output.num_sampled.to(torch.int64)
+        sampled = sampler_output.sampled_token_ids.to(torch.int64)
+        cols = torch.arange(sampled.shape[1], device=sampled.device)
+        # Columns past num_sampled are not initialized.
+        sampled = sampled.masked_fill(cols[None, :] >= num_sampled[:, None], -1)
+        packed = torch.cat(
+            (
+                sampled.reshape(-1),
+                num_sampled,
+                sampler_output.num_rejected.to(torch.int64),
+            )
+        ).unsqueeze(0)
+        gathered = tensor_model_parallel_all_gather(packed, dim=0)
+        if not bool((gathered == packed).all()):
+            raise RuntimeError(
+                "P8: TP ranks sampled different tokens on a replicated step. "
+                "Set VLLM_M5_BSS_MIN_REQS=0 to batch-shard every step."
+            )
 
     def postprocess_sampled(
         self,
@@ -2553,6 +2724,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        # P8: this step's drafts, as written to the request states.
+        proposed_draft_tokens: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
@@ -2586,6 +2759,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            proposed_draft_tokens = draft_tokens
             if self.draft_early_exit is not None:
                 self.draft_early_exit.record_num_drafted(
                     input_batch.idx_mapping, num_spec_tokens
@@ -2598,7 +2772,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            draft_tokens = self._p8_step_draft_tokens(
+                input_batch, proposed_draft_tokens
+            )
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )
@@ -2639,6 +2815,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
+
+    def _p8_step_draft_tokens(
+        self, input_batch: InputBatch, proposed: torch.Tensor | None
+    ) -> torch.Tensor:
+        """[num_reqs, num_speculative_steps] The draft tokens to report for
+        this step.
+
+        The speculator's drafts were just written to the request states, so
+        gathering them back returns the same values. Without structured
+        outputs the handler only reads their width, and the gather is skipped.
+        """
+        if (
+            proposed is not None
+            and self._p8_draft_reuse
+            and self.pp_handler is None
+            and not input_batch.has_structured_output_reqs
+            and proposed.shape
+            == (input_batch.num_reqs, self.req_states.draft_tokens.shape[1])
+        ):
+            return proposed
+        # The handler copies these to the host on another stream, and
+        # `proposed` may alias a buffer that the next step overwrites.
+        return self.req_states.draft_tokens[input_batch.idx_mapping]
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()

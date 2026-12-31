@@ -1093,6 +1093,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
+        # Lab P5: load the SM90 kernel for Mistral 5's 8 indexer heads here, before
+        # any CUDA graph is captured.
+        from vllm.models.mistral.mistral5.nvidia import sm90_mqa_logits_h8
+
+        sm90_mqa_logits_h8.enable(self.vllm_config, self.layer_names, self.device)
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n

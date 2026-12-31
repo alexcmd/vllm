@@ -3,6 +3,9 @@
 """DSA lightning indexer and self-addressed FP8 key cache for Mistral 5."""
 
 import math
+import os
+from copy import copy
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -11,7 +14,9 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
@@ -25,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_mi
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
+    KimiK3IndexerMetadataBuilder,
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
@@ -36,10 +42,20 @@ from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
     _resolve_layer_name,
+    async_tensor_h2d,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    CommonAttentionMetadata,
+    max_decode_query_len,
+)
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillMetadata,
+)
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -51,6 +67,7 @@ from vllm.v1.kv_cache_interface import (
 # DeepGEMM instantiates its MQA-logits kernels only for these indexer head
 # counts (`csrc/apis/attention.hpp` asserts num_heads == 32 or 64).
 _DEEP_GEMM_MQA_LOGITS_NUM_HEADS = (32, 64)
+logger = init_logger(__name__)
 
 DEFAULT_DSA_FP8_INDEXER_Q_AMAX_FLOOR = 1e-10
 DEFAULT_DSA_FP8_INDEXER_K_AMAX_FLOOR = 1e-10
@@ -519,8 +536,115 @@ def packed_hybrid_block_size(
     return max(block_size, user_block_size)
 
 
+def _restore_m5_topk(
+    prefill: DeepseekV32IndexerPrefillMetadata, topk: torch.Tensor
+) -> None:
+    """Undo zigzag_split, not a second top-k. Never exchange decode rows."""
+    split = prefill.shardq_split
+    assert split is not None and not split.sequence_parallel
+    group = get_tp_group()
+    sizes = split.num_tokens_per_rank.tolist()
+    start = split.num_decode_tokens
+    assert len(sizes) == group.world_size and min(sizes) > 0
+    assert start + sum(sizes) <= topk.shape[0]
+    count = sizes[group.rank_in_group]
+    local = topk[start : start + count]
+    # Odd request lengths can give different row counts. A fixed-size
+    # collective also works without PyNccl all_gatherv. Don't send stale rows.
+    stride = max(sizes)
+    if count != stride:
+        local = F.pad(local, (0, 0, 0, stride - count), value=-1)
+    gathered = group.all_gather(local.contiguous(), dim=0)
+    logger.info_once("M5 P2: gathered folded ShardQ prefill top-k across TP ranks.")
+    if prefill.shardq_rows is None:
+        prefill.shardq_rows = async_tensor_h2d(
+            split.token_ids + start, device=topk.device, dtype=torch.int64
+        )
+    rows = prefill.shardq_rows
+    if min(sizes) == stride:
+        topk.index_copy_(0, rows, gathered)
+    else:
+        offset = 0
+        for rank, size in enumerate(sizes):
+            src = rank * stride
+            topk.index_copy_(0, rows[offset : offset + size], gathered[src : src + size])
+            offset += size
+
+
+class _UnmappedGroupIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
+    """Indexer metadata for a KV cache group that computes no slot mapping."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.written_slots = torch.zeros_like(self.slot_mapping_buffer)
+        # The base builder tests any(layer.use_shardq). A shared target/draft
+        # plan must be readable by *every* layer, including an unfused draft.
+        layers = self.vllm_config.compilation_config.static_forward_context
+        self.use_shardq = getattr(self, "use_shardq", False) and all(
+            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
+        )
+        self.use_sp_shardq = False
+        cc = self.vllm_config.compilation_config
+        self._capture_limit = max(
+            cc.max_prefill_cudagraph_capture_tokens or 0,
+            cc.max_cudagraph_capture_size or 0,
+        )
+
+    def _can_split(self, common: CommonAttentionMetadata) -> bool:
+        # No dynamic gathers or rank-dependent tensor shapes in captured steps.
+        if common.num_actual_tokens <= self._capture_limit or common.pcp_partitioned:
+            return False
+        # The native builder treats short extends as decode. ShardQ can
+        # disagree on this boundary: use the original plan rather than
+        # overlapping the decode output with compact prefill rows.
+        _, _, decode_tokens, prefill_tokens = split_decodes_and_prefills(
+            common,
+            decode_threshold=self.decode_threshold,
+            require_uniform=not (self.use_flattening or self.supports_varlen),
+            treat_short_extends_as_decodes=True,
+        )
+        if not prefill_tokens:
+            return False
+        _, _, start, _ = split_decodes_and_prefills(
+            common, decode_threshold=max_decode_query_len(self.vllm_config)
+        )
+        return start == decode_tokens
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        builder = self
+        if (
+            self.use_shardq
+            and common_attn_metadata.num_actual_tokens
+            >= self.vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+            and not self._can_split(common_attn_metadata)
+        ):
+            # Keep all of Kimi's slot-mapping buffers and decode workspaces;
+            # do not flip shared builder/config state while constructing a step.
+            builder = copy(self)
+            builder.use_shardq = False
+        return super(_UnmappedGroupIndexerMetadataBuilder, builder).build(
+            common_prefix_len,
+            replace(common_attn_metadata, slot_mapping=self.written_slots),
+            fast_build,
+        )
+
+
+class _UnmappedGroupIndexerBackend(KimiK3IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[_UnmappedGroupIndexerMetadataBuilder]:
+        return _UnmappedGroupIndexerMetadataBuilder
+
+
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the Mistral 5 DSA indexer."""
+
+    use_shardq = False
+    restore_m5_topk = staticmethod(_restore_m5_topk)
 
     def __init__(
         self,
@@ -532,6 +656,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
     ) -> None:
         super().__init__()
         self.self_addressed = self_addressed
+        attention_config = get_current_vllm_config().attention_config
+        self.own_kv_cache_group = attention_config.hisparse_config is not None
         self.kv_cache = torch.tensor([], dtype=dtype)
         self.head_dim = head_dim
         self.dtype = dtype
@@ -562,6 +688,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         return None
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.self_addressed and self.own_kv_cache_group:
+            return _UnmappedGroupIndexerBackend
         if self.self_addressed:
             return KimiK3IndexerBackend
         return DeepseekV32IndexerBackend
@@ -653,23 +781,74 @@ class Mistral5Indexer(nn.Module):
             skip_k_cache_insert=self.use_fused_fp8,
             skip_topk_buffer_clear=self.use_fused_fp8,
         )
+        pc = vllm_config.parallel_config
+        self.k_cache.use_shardq = (
+            self.use_fused_fp8
+            and self.k_cache.own_kv_cache_group
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and current_platform.is_device_capability_family(90)
+            and pc.tensor_parallel_size == 4
+            and pc.decode_context_parallel_size == 1
+            and not pc.use_ubatching
+            and vllm_config.lora_config is None
+            and vllm_config.attention_config.sparse_mla_shard_q
+            and self.indexer_op.logits_dtype == torch.float32
+            and self.indexer_op.topk_backend in ("auto", "per_row")
+            and self.topk_tokens == 2048
+            and os.getenv("M5_DISABLE_SHARDQ") != "1"
+        )
+        # Changing M may change the wq_b GEMM reduction order. Preserve the
+        # original projection shape unless that backend has passed parity.
+        self.compact_projection = (
+            self.k_cache.use_shardq and os.getenv("M5_SHARDQ_PROJECT_Q") == "1"
+        )
+        if self.k_cache.use_shardq:
+            self.k_cache.prepare_m5_q = self._prepare_m5_q
+
+    def _prepare_m5_q(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        metadata: DeepseekV32IndexerMetadata | None,
+        topk: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Inside the indexer eager break: select rows before FP8 quantization."""
+        prefill = None if metadata is None else metadata.prefill
+        if prefill is not None and prefill.shardq_split is not None:
+            rows = prefill.shardq_gather_indices
+            assert rows is not None and prefill.chunks
+            q = q.index_select(0, rows)
+            weights = weights.index_select(0, rows)
+        if self.compact_projection:
+            q = self.wq_b(q)[0].view(-1, self.n_heads, self.head_dim)
+        return _mistral5_indexer_q_quant_scale(
+            q, weights, self.n_heads_padded, self.weights_scale, self.q_amax_floor, topk
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q_in = self.q_input_norm(hidden_states)
-        q, _ = self.wq_b(q_in)
-        q = q.view(-1, self.n_heads, self.head_dim)
+        if self.compact_projection:
+            q = q_in
+        else:
+            q, _ = self.wq_b(q_in)
+            q = q.view(-1, self.n_heads, self.head_dim)
         kw, _ = self.wk_weights_proj(hidden_states)
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
 
         if self.use_fused_fp8:
-            q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
-                q,
-                weights,
-                self.n_heads_padded,
-                self.weights_scale,
-                self.q_amax_floor,
-                self.topk_indices_buffer,
-            )
+            if self.k_cache.use_shardq:
+                # Pass unquantized rows to the metadata-aware eager break.
+                assert q.dtype == torch.bfloat16
+                q_fp8 = q
+            else:
+                q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
+                    q,
+                    weights,
+                    self.n_heads_padded,
+                    self.weights_scale,
+                    self.q_amax_floor,
+                    self.topk_indices_buffer,
+                )
             assert self.k_norm.weight is not None and self.k_norm.bias is not None
             torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
                 k,

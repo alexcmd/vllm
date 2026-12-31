@@ -93,6 +93,9 @@ from vllm.models.mistral.mistral5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_hisparse import (
+    build_hisparse_index_group_builder,
+)
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (
     WideRead,
     WideReadResult,
@@ -103,6 +106,7 @@ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -273,6 +277,7 @@ class Mistral5DecoderLayer(nn.Module):
         spec: Mistral5LayerSpec,
         layer_idx: int,
         topk_indices_buffer: torch.Tensor | None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None,
         fuse_wide_ar: bool,
         prefix: str,
     ) -> None:
@@ -329,11 +334,19 @@ class Mistral5DecoderLayer(nn.Module):
                 has_indexer=spec.has_indexer,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.fuse_wide_ar,
+                index_group_builder=index_group_builder,
             )
 
         # Populated by Mistral5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
+        # FP8 SparseMQA prefills borrow `current_workspace_manager()` scratch,
+        # so cross-mixer aux-stream MoE overlap only runs on them in FULL decode
+        # graphs where `prefill is None`.
+        self._is_fp8_sparse_mqa = bool(
+            isinstance(self.self_attn, MistralSparseMQAAttention)
+            and getattr(getattr(self.self_attn.attn, "impl", None), "is_fp8", False)
+        )
 
     def sp_residual_mxfp8_readers(
         self,
@@ -429,6 +442,20 @@ class Mistral5DecoderLayer(nn.Module):
         else:
             normed, linear_input = block_input[0]
 
+        shortcut_dep: torch.Tensor | None = None
+        if (
+            gather is None
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.mlp.cross_mixer_overlap_enabled
+        ):
+            shortcut_opt_pre, down_proj_pre = block_input[1]
+            assert shortcut_opt_pre is not None
+            shortcut_dep = self.mlp.begin_shortcut_overlap(
+                shortcut_opt_pre,
+                down_proj_pre,
+                allow_cross_mixer_sparse=not self._is_fp8_sparse_mqa,
+            )
+
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
@@ -499,6 +526,7 @@ class Mistral5DecoderLayer(nn.Module):
                     down_proj_input,
                     scatter=scatter,
                     gather_routed=gather if use_local_moe else None,
+                    shortcut_dep=shortcut_dep,
                 )
                 if scatter is not None:
                     shared_output = maybe_scatter_sublayer(
@@ -552,6 +580,7 @@ class Mistral5Model(nn.Module):
             self.embed_tokens = PPMissingLayer()
 
         self.topk_indices_buffer: torch.Tensor | None = None
+        index_group_builder = None
         if any(spec.use_sparse for spec in self.layer_specs):
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.topk_indices_buffer = torch.empty(
@@ -559,6 +588,9 @@ class Mistral5Model(nn.Module):
                 config.index_topk,
                 dtype=torch.int32,
                 device=current_platform.device_type,
+            )
+            index_group_builder = build_hisparse_index_group_builder(
+                vllm_config, self.topk_indices_buffer
             )
 
         parallel_config = vllm_config.parallel_config
@@ -582,6 +614,7 @@ class Mistral5Model(nn.Module):
                 spec=self.layer_specs[int(prefix.rsplit(".", 1)[-1])],
                 layer_idx=int(prefix.rsplit(".", 1)[-1]),
                 topk_indices_buffer=self.topk_indices_buffer,
+                index_group_builder=index_group_builder,
                 fuse_wide_ar=fuse_wide_ar,
                 prefix=prefix,
             ),
@@ -881,6 +914,13 @@ class Mistral5ForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        logits = self.logits_processor(
+            self.lm_head, hidden_states, skip_gather=True
+        )
+        assert logits is not None
+        return logits
+
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
         for idx, spec in enumerate(self.model.layer_specs):
@@ -1005,6 +1045,9 @@ class Mistral5ForConditionalGeneration(
             num_physical_experts, num_local_physical_experts
         )
         self._sync_moe_metadata_from_language_model()
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self._trainer_vision_mapper.apply(weights))

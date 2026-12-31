@@ -739,6 +739,22 @@ def mqa_logits_mx_inputs(
     return q_scale, weights.to(logits_dtype)
 
 
+# Lab P5: FP32 kernels for FP8 queries padded with zero heads, by (heads, head dim).
+_padded_mqa_logits: dict[tuple[int, int], Callable[..., torch.Tensor]] = {}
+
+
+def set_padded_mqa_logits(
+    shape: tuple[int, int], kernel: Callable[..., torch.Tensor] | None
+) -> None:
+    """Run `kernel(q, k, k_scales, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k)`
+    for `fp8_fp4_mqa_logits` calls with queries [M, *shape], or DeepGEMM's for None.
+    Process-wide: only where all such queries have the zero heads the kernel skips."""
+    if kernel is None:
+        _padded_mqa_logits.pop(shape, None)
+    else:
+        _padded_mqa_logits[shape] = kernel
+
+
 def fp8_fp4_mqa_logits(
     q: tuple[torch.Tensor, torch.Tensor | None],
     kv: tuple[torch.Tensor, torch.Tensor],
@@ -778,6 +794,11 @@ def fp8_fp4_mqa_logits(
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
         return _missing()
+    padded_kernel = _padded_mqa_logits.get(tuple(q[0].shape[1:]))
+    if padded_kernel and q[1] is None and logits_dtype == torch.float32:
+        return padded_kernel(
+            q[0], *kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k
+        )
     return _fp8_fp4_mqa_logits_impl(
         q,
         kv,

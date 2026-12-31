@@ -656,6 +656,20 @@ def sparse_attn_indexer(
     fp4_dtype = torch.uint8 if current_platform.is_xpu() else torch.int8
     k_cache_prefix = _resolve_layer_name(k_cache_prefix)
 
+    # Mistral-5/HiSparse only. This op is already a graph split point: do
+    # not specialize the compiled model on per-step local Q counts/addresses.
+    m5_cache = None
+    if q_quant.dtype == torch.bfloat16 and skip_k_cache_insert:
+        cache_layer = forward_context.no_compile_layers.get(k_cache_prefix)
+        if getattr(cache_layer, "prepare_m5_q", None) is not None:
+            m5_cache = cache_layer
+            metadata = (
+                attn_metadata[k_cache_prefix] if isinstance(attn_metadata, dict) else None
+            )
+            q_quant, weights = m5_cache.prepare_m5_q(
+                q_quant, weights, metadata, topk_indices_buffer
+            )
+
     if candidate_blocks is not None:
         # Candidate blocks are request-local; the DCP-sharded logits layout
         # would need per-rank translation that is not implemented.
@@ -1160,6 +1174,11 @@ def sparse_attn_indexer(
                 )
             # Free this chunk's logits before the next chunk allocates its own.
             del logits
+
+        # Restore full logical rows before HiSparse publishes its ready event.
+        # No decode-token exchange or second selection (including ties).
+        if m5_cache is not None and prefill_metadata.shardq_split is not None:
+            m5_cache.restore_m5_topk(prefill_metadata, topk_indices_buffer)
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
